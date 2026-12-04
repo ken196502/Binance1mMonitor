@@ -113,6 +113,7 @@ export type PaperSignalLabel =
   | (string & {});
 
 export interface KlineStatsStrategyLiveConfig {
+  impulseMode?: "surge" | "consolidation";
   rules?: import("./strategy-rules.ts").FeatureCondition[];
   topN?: number;               // 适用榜单 Top N (默认 10)
   minDayChange?: number;       // 24h 涨幅下限 (默认 10%)

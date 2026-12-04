@@ -1,15 +1,18 @@
 import { factorRanges, factorWindows, type FactorWindows } from "./factor-settings.ts";
-import { FEATURE_VERSION, type FeatureVector } from "./features.ts";
-import { replayStrategies, type ReplayStrategy, type ReplayTrade } from "./strategy-replay.ts";
+import { FEATURE_VERSION } from "./features.ts";
+import { type ReplayStrategy } from "./strategy-replay.ts";
 import type { FactorDataset } from "./factor-data.ts";
 import type { StrategyDefinition } from "./strategy-definition.ts";
-import { getLeverageForWinRate } from "./trading-core.ts";
+import { createFactorEvaluator, factorCoverage } from "./factor-evaluation.ts";
+import { selectFactorCandidates, type SelectionRow } from "./factor-selection.ts";
+import { expandedFactorCandidates } from "./factor-search-space.ts";
+import { STREAK_LIVE_DEFAULT_CONFIG, HOURLY_SUPPRESSION_LIVE_DEFAULT_CONFIG, DEEP_REBOUND_LIVE_DEFAULT_CONFIG, PEAK_REBOUND_LIVE_DEFAULT_CONFIG, W_BOTTOM_DIVERGENCE_DEFAULT_CONFIG } from "./strategy-legacy-config.ts";
 import {
   streakPreset, hourlyPreset, deepReboundPreset, reboundPreset, wBottomPreset,
 } from "./strategy-presets.ts";
 import {
   FACTOR_POLICY_VERSION,
-  passesFactorMetrics, type FactorCandidate, type FactorMetrics, type FactorMiningResult, type FactorSide,
+  type FactorCandidate, type FactorMiningResult, type FactorSide,
 } from "./factor-policy.ts";
 
 export interface PresetCandidateItem {
@@ -19,7 +22,7 @@ export interface PresetCandidateItem {
 }
 
 export function presetStrategyCandidates(): Record<string, PresetCandidateItem[]> {
-  return {
+  const groups: Record<string, PresetCandidateItem[]> = {
     streak: [
       { minHighChange24h: 20, ampDivisor: 8, minStreakCount: 2, holdMinutes: 15, exitX: 50, exitN: 1.5, exitM: 3.0 },
       { minHighChange24h: 20, ampDivisor: 10, minStreakCount: 2, holdMinutes: 15, exitX: 50, exitN: 1.5, exitM: 3.0 },
@@ -64,28 +67,39 @@ export function presetStrategyCandidates(): Record<string, PresetCandidateItem[]
       { minDropPercent: 10, minNecklineBounce: 5.0, holdMinutes: 30 },
     ].map(c => ({ strategyId: "w_bottom_divergence", config: c, definition: wBottomPreset(c) })),
   };
+  // Neighbourhoods identified in remine-20261122; share them with offline runs.
+  for (const pullbackX of [8, 10, 12]) for (const reboundY of [2, 3, 4])
+    for (const holdMinutes of [20, 30]) for (const minGreenRatio20 of [0.55, 0.65]) {
+      const config = { pullbackX, reboundY, holdMinutes, minGreenRatio20, tp1Percent: 3.5,
+        tp2Percent: 8, stopLossPercent: 7, stopLoss2Percent: 7, moveSlToEntryAfterTp1: true };
+      groups.rebound.push({ strategyId: "rebound", config, definition: reboundPreset(config) });
+    }
+  for (const pullbackX of [15, 20, 25]) for (const reboundY of [3, 5])
+    for (const holdMinutes of [20, 30]) for (const minGreenRatio20 of [0.55, 0.65]) {
+      const config = { pullbackX, reboundY, holdMinutes, minGreenRatio20, tp1Percent: 3.5,
+        tp2Percent: 8, stopLossPercent: 7, stopLoss2Percent: 7, moveSlToEntryAfterTp1: true };
+      groups.deep_rebound.push({ strategyId: "deep_rebound", config, definition: deepReboundPreset(config) });
+    }
+  const defaults: Record<string, object> = { streak: STREAK_LIVE_DEFAULT_CONFIG,
+    hourly_suppression: HOURLY_SUPPRESSION_LIVE_DEFAULT_CONFIG, deep_rebound: DEEP_REBOUND_LIVE_DEFAULT_CONFIG,
+    rebound: PEAK_REBOUND_LIVE_DEFAULT_CONFIG, w_bottom_divergence: W_BOTTOM_DIVERGENCE_DEFAULT_CONFIG };
+  for (const [id, items] of Object.entries(groups)) for (const item of items) {
+    // Persist the full evaluated config, so previous live overrides cannot survive.
+    item.config = { ...defaults[id], ...item.config, leverage: 3 };
+    item.definition = { ...item.definition, exit: { ...item.definition.exit, leverage: 3 } };
+  }
+  return groups;
 }
 
-export function factorMetrics(trades: ReplayTrade[]): FactorMetrics {
-  const wins = trades.filter(t => t.isWin).length;
-  const n = trades.length;
-  const p = n ? wins / n : 0;
-  const z2 = 1.96 ** 2;
-  const wilsonLow = n ? (p + z2 / (2 * n) - 1.96 * Math.sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n) * 100 : 0;
-  const grossProfit = trades.reduce((s, t) => s + Math.max(0, t.netPercent), 0);
-  const grossLoss = trades.reduce((s, t) => s + Math.max(0, -t.netPercent), 0);
-  const netPercent = grossProfit - grossLoss;
-  return { trades: n, wins, winRate: p * 100, wilsonLow, grossProfit, grossLoss,
-    profitFactor: grossLoss ? grossProfit / grossLoss : grossProfit ? null : 0,
-    netPercent, avgNetPercent: n ? netPercent / n : 0 };
-}
+export { factorMetrics } from "./factor-evaluation.ts";
 
-export function factorCandidates(): ReplayStrategy[] {
+/** Keep the previous catalogue available for like-for-like regression runs. */
+export function legacyFactorCandidates(): ReplayStrategy[] {
   const candidates: ReplayStrategy[] = [];
   
   // 1. 做空高胜率候选网格 (覆盖历史验证最佳的 5m/10m 冲高诱多、MA破位/受阻、绿柱比例与大波段止盈止损)
   // 核心约束：24h最高涨幅不到 20% 的做空失败概率极大，加入 24h 最高涨幅区间网格 [20%+] 与 [20%~100%]
-  const shortHighRanges = [
+  const shortHighRanges: ReadonlyArray<{ minHighChange24h: number; maxHighChange24h?: number }> = [
     { minHighChange24h: 20 },
     { minHighChange24h: 20, maxHighChange24h: 100 },
   ] as const;
@@ -165,170 +179,75 @@ export function factorCandidates(): ReplayStrategy[] {
     }
   }
 
+  // Exact watchlist configuration plus a small predeclared neighbourhood.
+  for (const intervalWindow of [5, 10, 15]) for (const ampDivisor of [8, 10, 12])
+    for (const holdMinutes of [30, 45]) for (const stopLossPercent of [3, 5]) {
+      candidates.push({ id: `SHORT:ma60-watch:${intervalWindow}:${ampDivisor}:${holdMinutes}:${stopLossPercent}`,
+        side: "SHORT", intervalWindow, ampDivisor, holdMinutes, maRequirement: "MA60_RESIST",
+        macdRequirement: "HIST_WEAKENING", candleRequirement: "NONE", topN: 10,
+        minDayChange: 10, minHighChange24h: 20, tp1Percent: 3, tp2Percent: 7,
+        stopLossPercent, stopLoss2Percent: 5, cooldownMinutes: 20, moveSlToEntryAfterTp1: true, leverage: 3 });
+    }
   return candidates;
 }
 
-/** Select on train/validation only; inspect the final holdout ONCE per direction. */
+/** Search both existing patterns and explicit impulse / exit-size variants. */
+export function factorCandidates(): ReplayStrategy[] {
+  return [...legacyFactorCandidates(), ...expandedFactorCandidates()];
+}
+
+/** Identical staged selection for quant directions and named presets. */
 export function mineFactors(
   data: FactorDataset,
   costs: FactorMiningResult["costs"],
   candidates = factorCandidates(),
   windows?: Partial<FactorWindows>,
   targetStrategyId?: string,
+  onEvaluated?: (family: string, row: SelectionRow<ReplayStrategy | PresetCandidateItem>) => void,
 ): FactorMiningResult {
-  const end = data.dataAsOf;
-  const { train, validation, holdout } = factorRanges(end, windows);
-  const fvCache = new Map<string, FeatureVector | null>();
-  const evaluate = (strategy: ReplayStrategy, range: { start: number; end: number }) => factorMetrics(
-    replayStrategies(data.candles, data.indices, data.times, data.boards, [strategy], range, { costs, fvCache, leverage: 3 }).trades,
-  );
+  const ranges = factorRanges(data.dataAsOf, windows);
+  const evaluate = createFactorEvaluator(data, costs);
+  const groups: Record<string, Array<ReplayStrategy | PresetCandidateItem>> = {
+    kline_stats_long: candidates.filter(c => c.side === "LONG"),
+    kline_stats_short: candidates.filter(c => c.side === "SHORT"),
+    ...presetStrategyCandidates(),
+  };
+  if (targetStrategyId && !groups[targetStrategyId]) throw new Error(`未知挖掘策略: ${targetStrategyId}`);
   const result: FactorMiningResult = {
-    windows: factorWindows(windows),
-    policyVersion: FACTOR_POLICY_VERSION, featureVersion: FEATURE_VERSION, dataAsOf: end,
-    datasetHash: data.datasetHash, trials: 0, costs,
+    windows: factorWindows(windows), policyVersion: FACTOR_POLICY_VERSION, featureVersion: FEATURE_VERSION,
+    dataAsOf: data.dataAsOf, datasetHash: data.datasetHash, trials: 0, costs, targetStrategyId,
     sides: { LONG: { reason: "非本轮目标策略" }, SHORT: { reason: "非本轮目标策略" } },
-    targetStrategyId,
+    strategies: {}, diagnostics: {}, coverage: {},
   };
-  const hasValidation = validation.end > validation.start;
-
-  // Determine if we should evaluate quant sides (LONG/SHORT)
-  const shouldEvaluateSide = (side: FactorSide) => {
-    if (!targetStrategyId) return true;
-    if (side === "LONG" && targetStrategyId === "kline_stats_long") return true;
-    if (side === "SHORT" && targetStrategyId === "kline_stats_short") return true;
-    return false;
-  };
-
-  const sidesToEvaluate = (["LONG", "SHORT"] as FactorSide[]).filter(shouldEvaluateSide);
-  for (const side of sidesToEvaluate) {
-    result.sides[side] = { reason: "训练/验证样本不足或收益未达标" };
-    const sideCandidates = candidates.filter(c => c.side === side);
-    result.trials += sideCandidates.length;
-    let best: { strategy: ReplayStrategy; train: FactorMetrics; validation?: FactorMetrics } | undefined;
-    for (const strategy of sideCandidates) {
-      const trainMetrics = evaluate(strategy, train);
-      if (!passesFactorMetrics(trainMetrics, 3)) continue;
-      let valMetrics: FactorMetrics | undefined;
-      if (hasValidation) {
-        valMetrics = evaluate(strategy, validation);
-        if (!passesFactorMetrics(valMetrics, 1, true)) continue;
-      }
-      const score = valMetrics ?? trainMetrics;
-      const bestScore = best ? (best.validation ?? best.train) : undefined;
-      if (!best || !bestScore || score.wilsonLow > bestScore.wilsonLow ||
-        (score.wilsonLow === bestScore.wilsonLow && score.avgNetPercent > bestScore.avgNetPercent)) {
-        best = { strategy, train: trainMetrics, validation: valMetrics };
-      }
-    }
-    if (!best) continue;
-    const holdoutMetrics = evaluate(best.strategy, holdout);
-    if (!passesFactorMetrics(holdoutMetrics, 1)) {
-      result.sides[side] = { reason: `候选在留出检验未达标 (笔数${holdoutMetrics.trades}, 胜率${holdoutMetrics.winRate.toFixed(1)}%, 净利${holdoutMetrics.netPercent.toFixed(1)}%)` };
-      continue;
-    }
-    const { id, side: _, ...config } = best.strategy;
-    const holdoutWinRate = holdoutMetrics.winRate;
-    const effectiveWinRate = holdoutWinRate > 0 && holdoutMetrics.trades > 0 ? holdoutWinRate : best.train.winRate;
-    const candidateLeverage = getLeverageForWinRate(effectiveWinRate);
-    const candidate: FactorCandidate = { id, config: { ...(config as FactorCandidate["config"]), leverage: candidateLeverage },
-      train: best.train, validation: best.validation, holdout: holdoutMetrics };
-    result.sides[side] = { candidate, reason: "近期训练和留出检验通过" };
+  const hasValidation = ranges.validation.end > ranges.validation.start;
+  const entries = Object.entries(groups).filter(([id]) => !targetStrategyId || id === targetStrategyId);
+  const maxHold = Math.max(0, ...entries.flatMap(([, items]) => items.map(c => "definition" in c ? c.definition.exit.holdMinutes : c.holdMinutes)));
+  for (const stage of ["train", "validation", "holdout"] as const) {
+    if (stage !== "validation" || hasValidation) result.coverage![stage] = factorCoverage(data, ranges[stage], maxHold);
   }
-
-  const presetCandidates = presetStrategyCandidates();
-  result.strategies = {};
-  const presetIds = Object.keys(presetCandidates);
-  const strategiesToEvaluate = targetStrategyId
-    ? (presetIds.includes(targetStrategyId) ? [targetStrategyId] : [])
-    : presetIds;
-
-  if (targetStrategyId && presetIds.includes(targetStrategyId)) {
-    result.trials = presetCandidates[targetStrategyId].length;
-  } else if (!targetStrategyId) {
-    result.trials = candidates.length;
-  }
-
-  for (const strategyId of strategiesToEvaluate) {
-    const items = presetCandidates[strategyId];
-    let best: { config: Record<string, any>; train: FactorMetrics; validation?: FactorMetrics; holdout: FactorMetrics } | undefined;
-    let maxTrainTrades = 0;
-    let bestFailedTrain: FactorMetrics | undefined;
-    let bestFailedVal: FactorMetrics | undefined;
-    let bestFailedHold: FactorMetrics | undefined;
-
-    for (const item of items) {
-      const trainTrades = replayStrategies(data.candles, data.indices, data.times, data.boards, [item.definition], train, { costs, fvCache, leverage: 3 }).trades;
-      const trainMetrics = factorMetrics(trainTrades);
-      if (trainMetrics.trades > maxTrainTrades) {
-        maxTrainTrades = trainMetrics.trades;
+  const dataOK = Object.values(result.coverage!).every(c => c.passed);
+  for (const [family, items] of entries) {
+    const selection = selectFactorCandidates(items,
+      (c, stage) => evaluate("definition" in c ? c.definition : c, ranges[stage]).metrics,
+      c => "definition" in c ? `${family}:${items.indexOf(c)}` : c.id,
+      hasValidation, row => onEvaluated?.(family, row), dataOK);
+    result.trials += selection.diagnostics.trials;
+    result.diagnostics![family] = selection.diagnostics;
+    const selected = selection.selected;
+    if (family.startsWith("kline_stats_")) {
+      const side: FactorSide = family.endsWith("long") ? "LONG" : "SHORT";
+      result.sides[side] = { reason: selection.reason };
+      if (selected) {
+        const { id, side: _, ...config } = selected.item as ReplayStrategy;
+        result.sides[side].candidate = { id, config: config as FactorCandidate["config"],
+          train: selected.train, validation: selected.validation, holdout: selected.holdout! };
       }
-      if (!bestFailedTrain || trainMetrics.avgNetPercent > bestFailedTrain.avgNetPercent) {
-        bestFailedTrain = trainMetrics;
-      }
-
-      if (trainMetrics.trades < 2 || trainMetrics.winRate < 60 || trainMetrics.netPercent <= 0) continue;
-
-      let valMetrics: FactorMetrics | undefined;
-      if (hasValidation) {
-        const valTrades = replayStrategies(data.candles, data.indices, data.times, data.boards, [item.definition], validation, { costs, fvCache, leverage: 3 }).trades;
-        valMetrics = factorMetrics(valTrades);
-        if (valMetrics.trades > 0 && (valMetrics.winRate < 50 || valMetrics.netPercent < 0)) {
-          bestFailedVal = valMetrics;
-          continue;
-        }
-      }
-
-      const holdTrades = replayStrategies(data.candles, data.indices, data.times, data.boards, [item.definition], holdout, { costs, fvCache, leverage: 3 }).trades;
-      const holdMetrics = factorMetrics(holdTrades);
-      if (holdMetrics.trades > 0 && (holdMetrics.winRate < 50 || holdMetrics.netPercent < 0)) {
-        bestFailedHold = holdMetrics;
-        continue;
-      }
-
-      const score = (valMetrics ?? trainMetrics).avgNetPercent;
-      const bestScore = best ? (best.validation ?? best.train).avgNetPercent : -Infinity;
-      if (!best || score > bestScore) {
-        best = { config: item.config, train: trainMetrics, validation: valMetrics, holdout: holdMetrics };
-      }
-    }
-
-    if (best) {
-      const bestWinRate = best.holdout?.winRate && best.holdout.trades > 0 ? best.holdout.winRate : best.train.winRate;
-      const strategyLeverage = getLeverageForWinRate(bestWinRate);
-      result.strategies[strategyId] = {
-        candidate: {
-          strategyId,
-          config: { ...best.config, leverage: strategyLeverage },
-          train: best.train,
-          validation: best.validation,
-          holdout: best.holdout,
-        },
-        reason: "近期行情回测验证通过",
-      };
     } else {
-      let failReason = "近期样本不足或未达收益门槛";
-      if (maxTrainTrades === 0) {
-        failReason = "近期训练集无触发样本 (0 笔，未出现该形态)";
-      } else if (maxTrainTrades < 2) {
-        failReason = `近期训练样本不足 (最多仅 ${maxTrainTrades} 笔，门槛要求 >= 2 笔)`;
-      } else if (bestFailedHold) {
-        failReason = `候选在留出检验未达标 (笔数 ${bestFailedHold.trades}, 胜率 ${bestFailedHold.winRate.toFixed(1)}%, 净利 ${bestFailedHold.netPercent.toFixed(1)}%)`;
-      } else if (bestFailedVal) {
-        failReason = `候选在验证集未达标 (笔数 ${bestFailedVal.trades}, 胜率 ${bestFailedVal.winRate.toFixed(1)}%, 净利 ${bestFailedVal.netPercent.toFixed(1)}%)`;
-      } else if (bestFailedTrain) {
-        if (bestFailedTrain.winRate < 60) {
-          failReason = `训练集胜率未达标 (最高胜率仅 ${bestFailedTrain.winRate.toFixed(1)}% < 60%，样本 ${bestFailedTrain.trades} 笔)`;
-        } else if (bestFailedTrain.netPercent <= 0) {
-          failReason = `训练集净收益未达标 (净利 ${bestFailedTrain.netPercent.toFixed(1)}% <= 0，样本 ${bestFailedTrain.trades} 笔)`;
-        } else {
-          failReason = `训练集回测未通过 (笔数 ${bestFailedTrain.trades}, 胜率 ${bestFailedTrain.winRate.toFixed(1)}%, 净利 ${bestFailedTrain.netPercent.toFixed(1)}%)`;
-        }
-      }
-      result.strategies[strategyId] = {
-        reason: failReason,
-      };
+      result.strategies![family] = { reason: selection.reason };
+      if (selected) result.strategies![family].candidate = { strategyId: family,
+        config: (selected.item as PresetCandidateItem).config, train: selected.train,
+        validation: selected.validation, holdout: selected.holdout! };
     }
   }
-
   return result;
 }

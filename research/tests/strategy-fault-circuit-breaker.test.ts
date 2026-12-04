@@ -250,7 +250,7 @@ test("fault triggers targeted strategy re-mining, sets 60m cooldown if failed, a
   assert.equal(readyAfter60m?.strategyId, "streak");
 });
 
-test("FactorMiningService only mines faulted strategies and skips when healthy", async () => {
+test("FactorMiningService discovers while healthy and retains immediate fault retries", async () => {
   const engine = new PaperTradingEngine({ storageFile: null });
   let clock = now;
   let jobTarget: string | undefined;
@@ -294,19 +294,26 @@ test("FactorMiningService only mines faulted strategies and skips when healthy",
   let miningPromise: Promise<void> | undefined;
   engine.onStrategyStopped = (id) => { miningPromise = service.triggerStrategyMining(id); };
 
-  // 1. Initially all healthy and previously active, pollFaultedMining does nothing!
+  // 1. Healthy strategies do not suppress periodic discovery.
   engine.getFactorMiningState().lastCompletedAt = clock;
   engine.getFactorMiningState().sides.SHORT.active = { ...mockMetrics(), id: "short", config: {} as any, train: mockMetrics(), holdout: mockMetrics(), revision: "rev1", dataAsOf: clock, expiresAt: clock + 3600_000, featureVersion: FEATURE_VERSION, policyVersion: FACTOR_POLICY_VERSION, costs: { takerFeeBps: 5, slippageBps: 2 } };
   
   await service.pollFaultedMining();
-  assert.equal(runCount, 0, "no mining while strategies are healthy");
+  assert.equal(runCount, 1, "full discovery runs even while healthy");
+  assert.equal(jobTarget, undefined);
+  await service.pollFaultedMining();
+  assert.equal(runCount, 1, "the refresh deadline prevents a busy loop");
 
   // 2. Strategy stops due to 2 consecutive losses -> immediate targeted trigger
   engine.stopStrategy("streak", "连续亏损2笔", 2, 2, 0, -2, clock);
   await miningPromise;
-  assert.equal(runCount, 1, "mining immediately triggered on strategy stop");
+  assert.equal(runCount, 2, "mining immediately triggered on strategy stop");
   assert.equal(jobTarget, "streak", "mined specifically for faulted strategy");
   assert.equal(engine.isStrategyFaulted("streak"), false, "strategy resumed after successful re-mining");
+  clock += 15 * 60_000;
+  await service.pollFaultedMining();
+  assert.equal(runCount, 3, "targeted work cannot postpone the full discovery deadline");
+  assert.equal(jobTarget, undefined);
 });
 
 test("manual reset: clearStrategyFault and clearAllStrategyFaults clear fault state and allow trading", () => {
@@ -392,7 +399,7 @@ test("trade history evaluation window resets after fault clear so 1 loss does no
   assert.equal(engine.isStrategyFaulted("streak"), false, "single loss after reset must not re-trigger consecutive loss fault");
 });
 
-test("mineFactors distinguishes 0 samples, insufficient samples and low win rate/return for preset strategies", () => {
+test("mineFactors reports missing data separately from strategies with no signals", () => {
   const dummyData = {
     candles: new Map(),
     boards: new Map(),
@@ -404,6 +411,8 @@ test("mineFactors distinguishes 0 samples, insufficient samples and low win rate
   const res = mineFactors(dummyData, { takerFeeBps: 5, slippageBps: 2 }, undefined, undefined, "streak");
   assert.ok(res.strategies?.streak);
   assert.equal(res.strategies.streak.candidate, undefined);
-  assert.match(res.strategies.streak.reason, /无触发样本 \(0 笔/);
+  assert.match(res.strategies.streak.reason, /数据覆盖不足/);
+  assert.equal(res.trials, 0);
+  assert.equal(res.diagnostics?.streak.rejectionStage, "data");
 });
 

@@ -65,6 +65,11 @@ export class FactorMiningService {
   async pollFaultedMining(): Promise<void> {
     if (this.running) return;
     const now = this.clock();
+    // Full discovery has its own deadline; repeated preset retries cannot starve it.
+    if (now >= (this.engine.getFactorMiningState().nextFullRunAt ?? 0)) {
+      await this.tick();
+      return;
+    }
     const readyFault = this.engine.getNextReadyFaultedStrategy(now);
     if (readyFault) {
       await this.tick({ targetStrategyId: readyFault.strategyId });
@@ -79,15 +84,10 @@ export class FactorMiningService {
     if (!config.factorMining?.enabled) { this.controller?.abort(); return; }
     if (this.running) return;
 
-    const readyFault = this.engine.getNextReadyFaultedStrategy(now);
-    const targetStrategyId = opts.targetStrategyId ?? readyFault?.strategyId;
+    const targetStrategyId = opts.targetStrategyId;
 
     if (!targetStrategyId && !opts.force) {
-      const hasAnyActive = !!(state.sides?.LONG?.active || state.sides?.SHORT?.active);
-      const isColdStart = !state.lastCompletedAt && !hasAnyActive;
-      if (!isColdStart && now < (state.nextRunAt ?? 0)) {
-        return;
-      }
+      if (now < (state.nextFullRunAt ?? 0)) return;
     }
 
     this.running = true;
@@ -95,7 +95,7 @@ export class FactorMiningService {
     const signature = factorConfigKey(config);
     this.engine.setFactorMiningState({ ...state, running: true, lastStartedAt: now, lastError: undefined });
 
-    const targetDesc = targetStrategyId ? `针对策略 [${targetStrategyId}]` : `针对性挖掘`;
+    const targetDesc = targetStrategyId ? `针对策略 [${targetStrategyId}]` : `全策略发现（量化多空及五类预设）`;
     console.log(`[factor-mining] ⏳ [${new Date(now).toISOString()}] 开始针对性因子模型训练与参数挖掘 (${targetDesc}, 10分钟超时看门狗监控中)...`);
     const notification = targetStrategyId
       ? this.engine.notifyFactorMiningStarted?.(config.factorMining, targetStrategyId)?.catch(e =>
@@ -133,15 +133,16 @@ export class FactorMiningService {
         targetStrategyId,
         appliedSides,
         appliedStrategies,
+        diagnostics: result.diagnostics,
+        coverage: result.coverage,
         timings: result.timings,
       };
       const currentState = this.engine.getFactorMiningState();
       const history = [...(currentState.history ?? []), record].slice(-20);
 
-      const remainingFaults = this.engine.getStrategyFaults().filter(f => f.nextMineAt && f.nextMineAt > completed);
-      const nextRunAt = remainingFaults.length > 0
-        ? Math.min(...remainingFaults.map(f => f.nextMineAt!))
-        : (targetStrategyId ? undefined : completed + (config.factorMining.refreshMinutes ?? 15) * MINUTE_MS);
+      const nextFullRunAt = targetStrategyId ? (state.nextFullRunAt ?? completed)
+        : completed + config.factorMining.refreshMinutes * MINUTE_MS;
+      const nextRunAt = Math.min(nextFullRunAt, ...this.engine.getStrategyFaults().map(f => f.nextMineAt ?? Infinity));
 
       this.engine.setFactorMiningState({
         ...currentState,
@@ -150,6 +151,7 @@ export class FactorMiningService {
         lastDurationMs: durationMs,
         lastDurationSec: durationSec,
         nextRunAt,
+        nextFullRunAt,
         history,
       });
 
@@ -188,6 +190,7 @@ export class FactorMiningService {
       };
       const currentState = this.engine.getFactorMiningState();
       const history = [...(currentState.history ?? []), record].slice(-20);
+      const nextFullRunAt = targetStrategyId ? (state.nextFullRunAt ?? completed) : completed + 15 * MINUTE_MS;
       this.engine.setFactorMiningState({
         ...currentState,
         running: false,
@@ -195,7 +198,8 @@ export class FactorMiningService {
         lastDurationMs: durationMs,
         lastDurationSec: durationSec,
         lastError: message,
-        nextRunAt: targetStrategyId ? completed + 60 * MINUTE_MS : this.clock() + 15 * MINUTE_MS,
+        nextFullRunAt,
+        nextRunAt: Math.min(nextFullRunAt, ...this.engine.getStrategyFaults().map(f => f.nextMineAt ?? Infinity)),
         history,
       });
       console.warn(`[factor-mining] ❌ [${new Date(completed).toISOString()}] 训练挖掘异常 (已耗时: ${durationSec}, 看门狗占用: ${timeoutUsagePercent}): ${message}`);

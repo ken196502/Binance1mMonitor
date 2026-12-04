@@ -22,6 +22,9 @@ export const CANDLE_REQUIREMENTS = [
 export function validateStrategySpec(value: unknown): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("策略参数必须是对象");
   const spec = value as Record<string, unknown>;
+  if (spec.impulseMode !== undefined && !["surge", "consolidation"].includes(String(spec.impulseMode))) {
+    throw new Error("impulseMode 必须为 surge 或 consolidation");
+  }
   if (spec.rules !== undefined) {
     if (!Array.isArray(spec.rules)) throw new Error("rules 必须是数组");
     for (const rule of spec.rules) validateRules(rule);

@@ -112,6 +112,7 @@ export function validateRules(value: unknown, depth = 0): asserts value is Featu
 
 /** Compile the old quant shorthand into exactly the same rule tree as every other preset. */
 export function compileFeatureSpec(side: "LONG" | "SHORT", spec: {
+  impulseMode?: "surge" | "consolidation";
   topN?: number; minDayChange?: number; maxDayChange?: number;
   minHighChange24h?: number; maxHighChange24h?: number;
   intervalWindow?: number; ampDivisor?: number;
@@ -132,7 +133,8 @@ export function compileFeatureSpec(side: "LONG" | "SHORT", spec: {
   if (spec.maxHighChange24h !== undefined) {
     rules.push(rule("highChange24h", "<=", spec.maxHighChange24h));
   }
-  rules.push(rule(`surgeRatio.${spec.intervalWindow ?? 5}`, side === "SHORT" ? ">=" : "<=", 1 / (spec.ampDivisor ?? 8)));
+  const impulseMode = spec.impulseMode ?? (side === "SHORT" ? "surge" : "consolidation");
+  rules.push(rule(`surgeRatio.${spec.intervalWindow ?? 5}`, impulseMode === "surge" ? ">=" : "<=", 1 / (spec.ampDivisor ?? 8)));
   const ma = spec.maRequirement ?? "NONE";
   const match = /^MA(10|20|30|60)_(SUPPORT|RESIST|BREAKOUT|BREAKDOWN|CLOSE_BELOW|CLOSE_ABOVE)$/.exec(ma);
   if (match) rules.push(rule(`ma.${match[1]}.${match[2].toLowerCase()}`, "==", true));

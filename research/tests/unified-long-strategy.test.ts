@@ -227,7 +227,7 @@ test('PaperTradingEngine: executes two-stage stop loss independently (SL1 cuts 5
   assert.ok(Math.abs(pos.sl2Price - 93.0) < 1e-4);
 
   // 1. Tick reaches 96.5 -> triggers Stage 1 stop loss ONLY
-  engine.onTick({ symbol: "TWOSTAGEUSDT", price: 96.5, time: now + 60000 });
+  engine.onTick({ symbol: "TWOSTAGEUSDT", price: 96.5, qty: 1, time: now + 60000 });
   assert.equal(pos.remainingFraction, 0.5, "Stage 1 stop must cut 50% of the position");
   assert.equal(pos.status, "PARTIAL");
   assert.equal(pos.exits.length, 1);
@@ -235,12 +235,12 @@ test('PaperTradingEngine: executes two-stage stop loss independently (SL1 cuts 5
   assert.equal(pos.exits[0].reason, "stop");
 
   // 2. Price recovers slightly to 95.0 -> position remains PARTIAL
-  engine.onTick({ symbol: "TWOSTAGEUSDT", price: 95.0, time: now + 120000 });
+  engine.onTick({ symbol: "TWOSTAGEUSDT", price: 95.0, qty: 1, time: now + 120000 });
   assert.equal(pos.remainingFraction, 0.5);
   assert.equal(pos.status, "PARTIAL");
 
   // 3. Price drops to 93.0 -> triggers Stage 2 stop loss
-  engine.onTick({ symbol: "TWOSTAGEUSDT", price: 93.0, time: now + 180000 });
+  engine.onTick({ symbol: "TWOSTAGEUSDT", price: 93.0, qty: 1, time: now + 180000 });
   assert.equal(pos.remainingFraction, 0, "Stage 2 stop must close remaining 50%");
   assert.equal(pos.status, "CLOSED");
   assert.equal(pos.exits.length, 2);

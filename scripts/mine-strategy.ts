@@ -35,7 +35,6 @@ const MINUTE = 60_000;
 export async function loadAllMinutes(dirs = [
   path.resolve("data/research/peak-rebound-1m-168h"),
   path.resolve("data/research/staged-1m-20261020-20261023"),
-  path.resolve("data/research/live-1m"),
 ]): Promise<{ dataset: MinuteDataset; datasetHash: string }> {
   const merged = new Map<string, Map<number, Candle>>();
   for (const dir of dirs) {
@@ -794,7 +793,7 @@ export async function main() {
     : (["UPPER_SHADOW_PINBAR", "BEARISH_BAR", "NONE"] as const);
   const shortHolds = isQuick ? [15, 30] : [15, 20, 30, 45];
 
-  const shortHighRanges = isQuick
+  const shortHighRanges: ReadonlyArray<{ minHighChange24h: number; maxHighChange24h?: number }> = isQuick
     ? ([{ minHighChange24h: 20 }] as const)
     : ([{ minHighChange24h: 20 }, { minHighChange24h: 20, maxHighChange24h: 100 }] as const);
 

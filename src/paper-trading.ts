@@ -9,7 +9,7 @@ import path from "node:path";
 import { validateStrategySpec } from "./strategy-spec.ts";
 import {
   DEFAULT_FACTOR_MINING, FACTOR_POLICY_VERSION, FACTOR_MAX_DATA_AGE_MS, MINUTE_MS,
-  emptyFactorState, initialFactorMiningState, factorConfigKey, passesFactorCandidate, validateFactorMiningConfig,
+  emptyFactorState, initialFactorMiningState, factorConfigKey, passesFactorCandidate, passesFactorEvidence, validateFactorMiningConfig,
   type FactorMiningConfig, type FactorMiningState, type FactorMiningResult, type FactorSide,
 } from "./factor-policy.ts";
 import {
@@ -449,7 +449,7 @@ export class PaperTradingEngine {
     const sideState = this.factorMiningState.sides[side];
     const active = sideState?.active;
     const config = side === "LONG" ? this.config.klineStatsLongConfig : this.config.klineStatsShortConfig;
-    if (!config || !active || active.revision.startsWith("baseline:") || !passesFactorCandidate(active)) return false;
+    if (!config || !active || active.revision.startsWith("baseline:") || !passesFactorCandidate(active, factorWindows(this.config.factorMining).validationMinutes > 0)) return false;
     const definition = this.config.strategies?.find(s => s.id === `kline_stats_${side.toLowerCase()}`);
     const validated = quantPreset(side, active.config);
     if (!definition || JSON.stringify(definition.entry) !== JSON.stringify(validated.entry) ||
@@ -474,9 +474,25 @@ export class PaperTradingEngine {
       const candidate = result.sides[side].candidate;
       if (candidate) {
         validateStrategySpec(candidate.config);
-        if (!passesFactorCandidate(candidate)) throw new Error(`${side} 因子未达到验证门槛`);
+        if (target && target !== `kline_stats_${side.toLowerCase()}`) throw new Error("挖掘结果包含非目标策略");
+        if (!passesFactorCandidate(candidate, factorWindows(result.windows).validationMinutes > 0)) throw new Error(`${side} 因子未达到验证门槛`);
       }
     }
+    const presetKeys = { streak: "streakConfig", hourly_suppression: "hourlySuppressionConfig",
+      deep_rebound: "deepReboundConfig", rebound: "reboundConfig", w_bottom_divergence: "wBottomDivergenceConfig" } as const;
+    const proposed = structuredClone(this.config);
+    for (const [id, info] of Object.entries(result.strategies ?? {})) {
+      if (info.candidate && ((target && target !== id) || info.candidate.strategyId !== id ||
+          !passesFactorEvidence(info.candidate, factorWindows(result.windows).validationMinutes > 0))) {
+        throw new Error(`${id} 预设未达到验证门槛或不属于本轮目标`);
+      }
+      if (info.candidate) {
+        const key = presetKeys[id as keyof typeof presetKeys];
+        if (!key) throw new Error(`未知预设 ${id}`);
+        proposed[key] = structuredClone(info.candidate.config);
+      }
+    }
+    validateStrategies(buildStrategyPresets(proposed));
     const appliedSides: ("LONG" | "SHORT")[] = [];
     for (const side of ["LONG", "SHORT"] as const) {
       const { candidate, reason } = result.sides[side];
@@ -518,11 +534,11 @@ export class PaperTradingEngine {
       for (const [strategyId, info] of Object.entries(result.strategies)) {
         if (info.candidate) {
           const config = structuredClone(info.candidate.config);
-          if (strategyId === "streak") this.config.streakConfig = { ...this.config.streakConfig, ...config };
-          else if (strategyId === "hourly_suppression") this.config.hourlySuppressionConfig = { ...this.config.hourlySuppressionConfig, ...config };
-          else if (strategyId === "deep_rebound") this.config.deepReboundConfig = { ...this.config.deepReboundConfig, ...config };
-          else if (strategyId === "rebound") this.config.reboundConfig = { ...this.config.reboundConfig, ...config };
-          else if (strategyId === "w_bottom_divergence") this.config.wBottomDivergenceConfig = { ...this.config.wBottomDivergenceConfig, ...config };
+          if (strategyId === "streak") this.config.streakConfig = config;
+          else if (strategyId === "hourly_suppression") this.config.hourlySuppressionConfig = config;
+          else if (strategyId === "deep_rebound") this.config.deepReboundConfig = config;
+          else if (strategyId === "rebound") this.config.reboundConfig = config;
+          else if (strategyId === "w_bottom_divergence") this.config.wBottomDivergenceConfig = config;
 
           const presets = buildStrategyPresets(this.config);
           const updatedDef = presets.find(p => p.id === strategyId);
@@ -611,6 +627,12 @@ export class PaperTradingEngine {
   }
 
   public getLeverageForSignal(signalType?: PaperSignalType, exitParams?: PaperExitParams): number {
+    // A managed factor must trade the leverage that was actually replayed.
+    if (this.config.factorMining?.enabled && signalType?.startsWith("kline_stats_")) {
+      const side = signalType === "kline_stats_long" ? "LONG" : "SHORT";
+      const active = this.factorMiningState.sides[side].active;
+      if (active) return exitParams?.leverage ?? active.config.leverage ?? 3;
+    }
     const winRate = this.getStrategyWinRate(signalType);
     if (winRate !== null && winRate !== undefined && winRate > 0) {
       return getLeverageForWinRate(winRate);
@@ -924,6 +946,8 @@ export class PaperTradingEngine {
         const next = (this.factorMiningState.lastCompletedAt ?? 0) + this.config.factorMining.refreshMinutes * MINUTE_MS;
         this.factorMiningState.nextRunAt = previous?.enabled
           ? Math.min(this.factorMiningState.nextRunAt ?? 0, next) : 0;
+        this.factorMiningState.nextFullRunAt = previous?.enabled
+          ? Math.min(this.factorMiningState.nextFullRunAt ?? 0, next) : 0;
       }
       if (!this.config.factorMining.enabled) {
         this.factorMiningState.sides.SHORT = { reason: "因子自动更新已关闭" };
@@ -2402,7 +2426,8 @@ export class PaperTradingEngine {
         }
         if (data.factorMining?.sides?.LONG && data.factorMining?.sides?.SHORT) {
           this.factorMiningState = { ...data.factorMining, running: false,
-            nextRunAt: data.factorMining.running ? 0 : data.factorMining.nextRunAt };
+            nextRunAt: data.factorMining.running ? 0 : data.factorMining.nextRunAt,
+            nextFullRunAt: data.factorMining.running ? 0 : data.factorMining.nextFullRunAt };
         }
         if (Array.isArray((data as any).strategyFaults)) {
           this.strategyFaults.clear();

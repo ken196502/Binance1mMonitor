@@ -4,7 +4,9 @@ import type { KlineStatsStrategyLiveConfig, StrategyFault } from "./types.ts";
 export type { StrategyFault };
 
 export const MINUTE_MS = 60_000;
-export const FACTOR_POLICY_VERSION = 2;
+export const FACTOR_POLICY_VERSION = 5;
+export const FACTOR_GATES = Object.freeze({ trainTrades: 10, validationTrades: 8, holdoutTrades: 5,
+  winRate: 65, profitFactor: 1.25, avgNetPercent: 0.15, validationWilsonLow: 48 });
 export const FACTOR_LOOKBACK_MINUTES = 48 * 60;
 export const FACTOR_TEST_MINUTES = DEFAULT_FACTOR_MINING.holdoutMinutes;
 export const FACTOR_MAX_DATA_AGE_MS = 5 * MINUTE_MS;
@@ -45,11 +47,31 @@ export interface FactorMiningResult {
   sides: Record<FactorSide, { candidate?: FactorCandidate; reason: string }>;
   strategies?: Record<string, { candidate?: StrategyMiningCandidate; reason: string }>;
   targetStrategyId?: string;
+  diagnostics?: Record<string, FactorSelectionDiagnostics>;
+  coverage?: Record<string, FactorCoverage>;
   timings?: {
     loadDatasetMs?: number;
     mineFactorsMs?: number;
     totalWorkerMs?: number;
   };
+}
+export interface FactorCoverage {
+  minutes: number;
+  boardMinutes: number;
+  expected: number;
+  covered: number;
+  boardRatio: number;
+  replayRatio: number;
+  passed: boolean;
+}
+export interface FactorSelectionDiagnostics {
+  trials: number;
+  trainPassed: number;
+  validationPassed: number;
+  holdoutChecked: number;
+  selectedId?: string;
+  maxTrainTrades: number;
+  rejectionStage?: "data" | "train" | "validation" | "holdout";
 }
 export interface ActiveFactor extends FactorCandidate {
   windows?: FactorWindows;
@@ -73,6 +95,8 @@ export interface FactorMiningRunRecord {
   error?: string;
   appliedSides: string[];
   appliedStrategies: string[];
+  diagnostics?: FactorMiningResult["diagnostics"];
+  coverage?: FactorMiningResult["coverage"];
   timings?: {
     loadDatasetMs?: number;
     mineFactorsMs?: number;
@@ -86,6 +110,7 @@ export interface FactorMiningState {
   lastDurationMs?: number;
   lastDurationSec?: string;
   nextRunAt?: number;
+  nextFullRunAt?: number;
   lastError?: string;
   datasetHash?: string;
   sides: Record<FactorSide, { active?: ActiveFactor; reason: string }>;
@@ -140,15 +165,20 @@ export const emptyFactorState = initialFactorMiningState;
 export function passesFactorMetrics(metrics: FactorMetrics, minTrades: number, confidence = false): boolean {
   return [metrics.trades, metrics.wins, metrics.winRate, metrics.wilsonLow, metrics.grossProfit,
     metrics.grossLoss, metrics.netPercent, metrics.avgNetPercent].every(Number.isFinite) &&
-    metrics.trades >= minTrades && metrics.winRate >= 60 && metrics.netPercent > 0 &&
-    metrics.avgNetPercent >= 0.15 && metrics.grossProfit > 0 && metrics.grossLoss >= 0 &&
-    metrics.grossProfit >= metrics.grossLoss * 1.15 && (!confidence || metrics.wilsonLow >= 20);
+    Number.isInteger(metrics.trades) && Number.isInteger(metrics.wins) && metrics.wins >= 0 && metrics.wins <= metrics.trades &&
+    metrics.trades >= minTrades && metrics.winRate >= FACTOR_GATES.winRate && metrics.netPercent > 0 &&
+    metrics.avgNetPercent >= FACTOR_GATES.avgNetPercent && metrics.grossProfit > 0 && metrics.grossLoss >= 0 &&
+    metrics.grossProfit >= metrics.grossLoss * FACTOR_GATES.profitFactor && (!confidence || metrics.wilsonLow >= FACTOR_GATES.validationWilsonLow);
 }
-export function passesFactorCandidate(candidate: FactorCandidate): boolean {
+export function passesFactorEvidence(candidate: Pick<FactorCandidate, "train" | "validation" | "holdout">, validationRequired = true): boolean {
+  return passesFactorMetrics(candidate.train, FACTOR_GATES.trainTrades) &&
+    (candidate.validation ? passesFactorMetrics(candidate.validation, FACTOR_GATES.validationTrades, true) : !validationRequired) &&
+    passesFactorMetrics(candidate.holdout, FACTOR_GATES.holdoutTrades);
+}
+export function passesFactorCandidate(candidate: FactorCandidate, validationRequired = true): boolean {
   const lev = candidate.config.leverage;
   const validLeverage = lev === undefined || [1, 2, 3, 5, 10].includes(lev);
-  return validLeverage && passesFactorMetrics(candidate.train, 3) &&
-    (!candidate.validation || passesFactorMetrics(candidate.validation, 1, true)) && passesFactorMetrics(candidate.holdout, 1);
+  return validLeverage && passesFactorEvidence(candidate, validationRequired);
 }
 /** Stable comparison also invalidates approval after manual parameter edits. */
 export function factorConfigKey(value: object): string {

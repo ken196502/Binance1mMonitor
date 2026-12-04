@@ -114,6 +114,7 @@ export interface FeatureRuleCondition extends FeatureCondition {
 }
 
 export interface KlineStatsStrategySpec {
+  impulseMode?: "surge" | "consolidation";
   topN?: number;
   minDayChange?: number;
   maxDayChange?: number;

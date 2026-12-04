@@ -94,8 +94,8 @@ export function wBottomPreset(config: Partial<WBottomDivergenceLiveConfig> = {})
 export function quantPreset(side: "LONG" | "SHORT", c: KlineStatsStrategySpec): StrategyDefinition {
   let label = side === "SHORT" ? "冲高破位" : "回踩支撑";
   if (["MA20_RESIST", "MA30_RESIST", "MA60_RESIST"].includes(c.maRequirement ?? "")) label = "均线受阻";
-  if (c.maRequirement === "MA_BEARISH_STACK") label = "空头排列";
-  if (c.maRequirement === "MA_BULLISH_STACK") label = "多头排列";
+  if (["MA_BEARISH_STACK", "MA_FRESH_BEAR", "MA_SUSTAINED_BEAR"].includes(c.maRequirement ?? "")) label = "空头排列";
+  if (["MA_BULLISH_STACK", "MA_FRESH_BULL", "MA_SUSTAINED_BULL"].includes(c.maRequirement ?? "")) label = "多头排列";
   if (["MA10_BREAKOUT", "MA20_BREAKOUT"].includes(c.maRequirement ?? "")) label = "均线突破";
   const sl1 = c.stopLossPercent ?? (side === "SHORT" ? 3 : 2.5);
   const sl2 = c.stopLoss2Percent ?? (c.stopLossPercent !== undefined ? (c.exitN !== undefined ? c.stopLossPercent * c.exitN : c.stopLossPercent) : (side === "SHORT" ? 5 : 4.5));

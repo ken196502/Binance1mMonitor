@@ -4,31 +4,82 @@ import type { Ticker24h } from "./binance.ts";
 import type { Observation } from "./strategy-watch.ts";
 import { readFeaturePath } from "./strategy-rules.ts";
 
+export interface StrategyMonitorSharedCache {
+  fvCache?: Map<string, FeatureVector | null>;
+  fvKey?: string;
+  bigBullCache?: Map<string, number>;
+  barStartCache?: Map<string, number>;
+  barKey?: string;
+}
+
 /** One lazy cache per symbol / closed bar, reused by all parameter combinations. */
 export class StrategyFeatureMonitor {
-  readonly bars: Candle[];
   readonly bar: Candle | undefined;
   readonly rawCandles?: Candle[];
   readonly rawTargetIdx?: number;
+  private readonly startIdx: number;
+  private barsCache?: Candle[];
   private cache = new Map<string, unknown>();
   private macdCache?: ReturnType<typeof computeMacd>;
   private vectorCache?: FeatureVector | null;
-  constructor(candles: Candle[], readonly ticker: Ticker24h, readonly rank: number, targetIdx = candles.length - 2, vector?: FeatureVector | null) {
+  private readonly shared?: StrategyMonitorSharedCache;
+  constructor(
+    candles: Candle[],
+    readonly ticker: Ticker24h,
+    readonly rank: number,
+    targetIdx = candles.length - 2,
+    vector?: FeatureVector | null,
+    shared?: StrategyMonitorSharedCache,
+  ) {
     this.rawCandles = candles;
     this.rawTargetIdx = targetIdx;
-    let start = Math.max(0, targetIdx - 499);
-    for (let i = targetIdx; i > start; i--) if (candles[i].time - candles[i - 1].time !== 60_000) { start = i; break; }
-    this.bars = targetIdx >= 0 && targetIdx < candles.length ? candles.slice(start, targetIdx + 1) : [];
-    this.bar = this.bars.at(-1);
+    this.shared = shared;
+    if (targetIdx >= 0 && targetIdx < candles.length) {
+      let start: number | undefined = shared?.barKey ? shared.barStartCache?.get(shared.barKey) : undefined;
+      if (start === undefined) {
+        start = Math.max(0, targetIdx - 499);
+        for (let i = targetIdx; i > start; i--) if (candles[i].time - candles[i - 1].time !== 60_000) { start = i; break; }
+        if (shared?.barKey) shared.barStartCache?.set(shared.barKey, start);
+      }
+      this.startIdx = start;
+      this.bar = candles[targetIdx];
+    } else {
+      this.startIdx = 0;
+      this.barsCache = [];
+      this.bar = undefined;
+    }
     this.vectorCache = vector;
   }
+  get barCount(): number {
+    return this.bar ? (this.rawTargetIdx! - this.startIdx + 1) : 0;
+  }
+  get bars(): Candle[] {
+    if (this.barsCache === undefined) {
+      this.barsCache = this.bar && this.rawCandles ? this.rawCandles.slice(this.startIdx, this.rawTargetIdx! + 1) : [];
+    }
+    return this.barsCache;
+  }
   get vector(): FeatureVector | null {
-    if (this.vectorCache === undefined) this.vectorCache = computeFeatureVector(this.bars, this.ticker, this.bars.length - 1, { rank: this.rank });
+    if (this.vectorCache === undefined) {
+      const fvKey = this.shared?.fvKey;
+      if (fvKey && this.shared?.fvCache?.has(fvKey)) {
+        this.vectorCache = this.shared.fvCache.get(fvKey)!;
+      } else {
+        this.vectorCache = this.bar && this.rawCandles
+          ? computeFeatureVector(this.rawCandles, this.ticker, this.rawTargetIdx!, { rank: this.rank })
+          : null;
+        if (fvKey) this.shared?.fvCache?.set(fvKey, this.vectorCache);
+      }
+    }
     return this.vectorCache;
   }
   private get macd() { return this.macdCache ??= computeMacd(this.bars.map(b => b.close)); }
 
   maxBullishGain(windowBars = 120): number {
+    const cacheKey = this.shared?.barKey ? `${this.shared.barKey}:${windowBars}` : undefined;
+    if (cacheKey && this.shared?.bigBullCache?.has(cacheKey)) {
+      return this.shared.bigBullCache.get(cacheKey)!;
+    }
     const list = this.rawCandles ?? this.bars;
     const targetIdx = this.rawTargetIdx ?? (this.bars.length - 1);
     if (!this.bar || targetIdx < 0 || list.length === 0) return 0;
@@ -44,6 +95,7 @@ export class StrategyFeatureMonitor {
         if (gain > maxGain) maxGain = gain;
       }
     }
+    if (cacheKey) this.shared?.bigBullCache?.set(cacheKey, maxGain);
     return maxGain;
   }
 
@@ -58,12 +110,12 @@ export class StrategyFeatureMonitor {
   }
   snapshot(): Record<string, unknown> { return Object.fromEntries(this.cache); }
   private compute(field: string): unknown {
-    const bar = this.bar, idx = this.bars.length - 1;
+    const bar = this.bar;
     if (!bar || !(bar.open > 0 && bar.close > 0 && bar.low > 0 && bar.high > 0)) return undefined;
     if (field === "rank") return this.rank;
     if (field === "dayChange") return this.ticker.priceChangePercent;
     if (field === "close") return bar.close;
-    if (field === "price.previousHigh") return this.bars[idx - 1]?.high;
+    if (field === "price.previousHigh") return this.barCount >= 2 ? this.rawCandles![this.rawTargetIdx! - 1]?.high : undefined;
     if (field.startsWith("price.")) return readFeaturePath(bar, field.slice(6));
     if (field === "upperShadowRatio") return Math.abs(bar.close - bar.open) > 0 ? Math.max(0, bar.high - Math.max(bar.open, bar.close)) / Math.abs(bar.close - bar.open) : 0;
     if (field === "upperRangeRatio") return bar.high > bar.low ? (bar.high - Math.max(bar.open, bar.close)) / (bar.high - bar.low) : 0;
@@ -88,6 +140,7 @@ export class StrategyFeatureMonitor {
     // Native vector fields keep identical SMA arithmetic in cached replay and live monitoring.
     const cachedVectorValue = readFeaturePath(this.vector, field);
     if (cachedVectorValue !== undefined) return cachedVectorValue;
+    const idx = this.bars.length - 1;
     const [kind, p1, p2, metric] = field.split(".");
     const n = Number(p1);
     if (kind === "hasBigBull") return this.hasBigBullishCandle(n || 120, Number(p2) || 5);

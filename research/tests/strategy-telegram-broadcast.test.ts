@@ -113,7 +113,7 @@ test("Telegram broadcasts for factor training start and applying new strategy pa
     const noTargetMsgCount = received.length;
 
     // 带 targetStrategyId 时发送 [策略停用触发针对性参数重挖] 播报
-    await service.tick({ targetStrategyId: "streak" });
+    await service.tick({ targetStrategyId: "kline_stats_short" });
     assert.equal(jobExecuted, true, "训练任务应被执行");
 
     // 等待异步 TG 消息接收
@@ -126,7 +126,7 @@ test("Telegram broadcasts for factor training start and applying new strategy pa
     // 验证第一条消息：针对性重挖开始播报
     const trainingMsg = received[noTargetMsgCount].text;
     assert.match(trainingMsg, /策略停用触发针对性参数重挖/);
-    assert.match(trainingMsg, /新高顶背离/);
+    assert.match(trainingMsg, /冲高破位/);
     assert.match(trainingMsg, /数据窗口/);
     assert.match(trainingMsg, /模拟成本/);
     assert.match(trainingMsg, /规则机制/);

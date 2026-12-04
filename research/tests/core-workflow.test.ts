@@ -77,6 +77,59 @@ test("conservative replay checks entry-bar stops before targets and settles peri
   assert.ok(result.maxDrawdownPct > 0);
 });
 
+test("SL1 closes half and a later recovery to TP2 matches the live two-stage ledger", () => {
+  for (const side of ["LONG", "SHORT"] as const) {
+    const list = bars();
+    const stop = side === "LONG" ? 96 : 104;
+    const target = side === "LONG" ? 106 : 94;
+    list[60] = { ...list[60], high: Math.max(100.1, stop), low: Math.min(99.9, stop), close: stop };
+    list[61] = { ...list[61], open: stop, high: Math.max(stop, target), low: Math.min(stop, target), close: target };
+    const s = strategy({ side, ampDivisor: side === "SHORT" ? 1000 : 10,
+      stopLossPercent: 3.5, stopLoss2Percent: 7, leverage: 3, cooldownMinutes: 30 });
+    const replayed = replay(list, s).trades[0];
+    const expected = (calcTradeReturn(side, 100, stop).netPercent + calcTradeReturn(side, 100, target).netPercent) / 2;
+    assert.equal(replayed.firstExitReason, "stop");
+    assert.equal(replayed.reason, "TP2");
+    assert.ok(Math.abs(replayed.netPercent - expected) < 1e-10);
+    const e = new PaperTradingEngine({ storageFile: null, factorMining: { enabled: false } as any });
+    const p = e.openPosition({ symbol: "TEST", side, entryPrice: 100, entryTime: list[60].time,
+      dayChangePercent: 20, signal, signalType: "streak", exitParams: s });
+    e.onTick({ symbol: "TEST", price: stop, qty: 1, time: list[60].time + 1 });
+    assert.equal(p.remainingFraction, 0.5);
+    assert.equal(p.isBreakevenArmed, undefined);
+    e.onTick({ symbol: "TEST", price: target, qty: 1, time: list[61].time + 1 });
+    assert.equal(p.status, "CLOSED");
+    assert.ok(Math.abs(p.totalNetPnlUsdt / p.notionalUsdt * 100 - replayed.netPercent) < 1e-10);
+  }
+});
+
+test("SL1 cannot claim a same-bar TP2 unless the close proves the recovery", () => {
+  const list = bars();
+  list[60] = { ...list[60], high: 107, low: 96, close: 100 };
+  const t = replay(list, strategy({ stopLossPercent: 3.5, stopLoss2Percent: 7 })).trades[0];
+  assert.equal(t.firstExitReason, "stop");
+  assert.equal(t.reason, "END_OF_PERIOD");
+  assert.ok(t.netPercent < 0);
+});
+
+test("SL1 timeout settles the remaining half at the deadline open on both sides", () => {
+  for (const side of ["LONG", "SHORT"] as const) {
+    const list = bars();
+    const stop = side === "LONG" ? 96 : 104;
+    const deadline = side === "LONG" ? 97 : 103;
+    list[60] = { ...list[60], high: Math.max(100, stop), low: Math.min(100, stop), close: stop };
+    list[61] = { ...list[61], open: stop, high: stop + 0.1, low: stop - 0.1, close: stop };
+    list[62] = { ...list[62], open: deadline, high: 120, low: 80, close: 100 };
+    const t = replay(list, strategy({ side, ampDivisor: side === "SHORT" ? 1000 : 10,
+      holdMinutes: 2, stopLossPercent: 3.5, stopLoss2Percent: 7, cooldownMinutes: 30 })).trades[0];
+    assert.equal(t.reason, "SL1_TIMEOUT");
+    assert.equal(t.exitTime, list[62].time);
+    assert.equal(t.exitPrice, deadline);
+    const expected = (calcTradeReturn(side, 100, stop).netPercent + calcTradeReturn(side, 100, deadline).netPercent) / 2;
+    assert.ok(Math.abs(t.netPercent - expected) < 1e-10);
+  }
+});
+
 test("portfolio enforces five total positions and one per strategy", () => {
   const map = new Map(Array.from({ length: 7 }, (_, i) => [`SYM${i}`, bars()]));
   const times = bars().map(b => b.time);
@@ -121,6 +174,7 @@ test("invalid remote shape patches are atomic and unknown enum rules fail closed
   assert.throws(() => engine.updateConfig({ leverage: 20, klineStatsLongConfig: { intervalWindow: 7 } }));
   assert.throws(() => engine.updateConfig({ klineStatsShortConfig: { tp1Percent: 20, tp2Percent: 2 } }));
   assert.throws(() => engine.updateConfig({ klineStatsLongConfig: { maRequirement: "TYPO" as any } }));
+  assert.throws(() => engine.updateConfig({ klineStatsLongConfig: { impulseMode: "TYPO" as any } }));
   assert.throws(() => engine.updateConfig({ marginPercent: 21 }));
   assert.throws(() => engine.updateConfig({ maxPositions: 6 }));
   assert.throws(() => engine.updateConfig({ maxPositionsPerStrategy: 2 }));

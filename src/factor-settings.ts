@@ -35,9 +35,9 @@ export function factorWindows(config: Partial<FactorWindows & FactorWindowOption
     ...(config.holdoutPoolHours ? { holdoutPoolHours: config.holdoutPoolHours } : {}),
   };
 }
-export function factorWindowKey(config: Partial<FactorWindows> = {}): string {
+export function factorWindowKey(config: Partial<FactorWindows & FactorWindowOptions> = {}): string {
   const w = factorWindows(config);
-  return `${w.trainingMinutes}:${w.validationMinutes}:${w.holdoutMinutes}`;
+  return JSON.stringify(w);
 }
 export function validateFactorMiningConfig(config: FactorMiningConfig): void {
   if (!config || typeof config !== "object" || Array.isArray(config) || typeof config.enabled !== "boolean" ||
@@ -50,7 +50,20 @@ export function validateFactorMiningConfig(config: FactorMiningConfig): void {
     const min = key === "trainingMinutes" ? 60 : key === "validationMinutes" ? 0 : 15;
     if (!Number.isInteger(windows[key]) || windows[key] < min || windows[key] > 4320) throw new Error(`${key} 必须是 ${min}~4320 分钟的整数`);
   }
-  if (Object.values(windows).reduce((a, b) => typeof b === "number" ? a + b : a, 0) > 4320) throw new Error("训练、验证与留出窗口总计不能超过 72 小时");
+  if (windows.trainingMinutes + windows.validationMinutes + windows.holdoutMinutes > 4320) throw new Error("训练、验证与留出窗口总计不能超过 72 小时");
+  // Historical pools must be wholly before training; never sample a holdout
+  // from the training/validation interval, even when an offset is supplied.
+  if (config.holdoutPoolHours) {
+    const [start, end] = config.holdoutPoolHours;
+    if (![start, end].every(Number.isFinite) || start > 72 || end < 0 || start <= end ||
+        end * 60 < windows.trainingMinutes + windows.validationMinutes ||
+        (start - end) * 60 < windows.holdoutMinutes) throw new Error("留出池必须在训练之前且足够容纳留出窗口（最长 72 小时）");
+  }
+  if (config.holdoutOffsetMinutes !== undefined && (!config.holdoutPoolHours ||
+      !Number.isInteger(config.holdoutOffsetMinutes) || config.holdoutOffsetMinutes < 0 ||
+      config.holdoutOffsetMinutes > (config.holdoutPoolHours[0] - config.holdoutPoolHours[1]) * 60 - windows.holdoutMinutes)) {
+    throw new Error("留出偏移必须位于留出池内");
+  }
 }
 export function normalizeFactorMiningConfig(config: FactorMiningConfig): NormalizedFactorMiningConfig {
   validateFactorMiningConfig(config);
@@ -74,6 +87,7 @@ export function getHoldoutOffsetMinutes(end: number, maxOffsetMinutes: number): 
 }
 
 export function factorRanges(end: number, config: Partial<FactorWindows & FactorWindowOptions> = {}) {
+  validateFactorMiningConfig({ ...DEFAULT_FACTOR_MINING, ...config });
   const windows = factorWindows(config);
 
   if (config.holdoutPoolHours) {
@@ -103,12 +117,12 @@ export function factorRanges(end: number, config: Partial<FactorWindows & Factor
 
   // 默认三段固定时段：
   // 训练时段：-28h ~ -4h (相对 end，默认 1440 分钟即 24 小时)
-  const trainEnd = end - 4 * 3600_000;
+  const trainEnd = end - (windows.validationMinutes + windows.holdoutMinutes) * 60_000;
   const trainStart = trainEnd - windows.trainingMinutes * 60_000;
   const train = { start: trainStart, end: trainEnd };
 
   // 验证时段：-4h ~ -2h (-4, -3 小时的 120 分钟验证)
-  const validationEnd = end - 2 * 3600_000;
+  const validationEnd = end - windows.holdoutMinutes * 60_000;
   const validationStart = validationEnd - windows.validationMinutes * 60_000;
   const validation = { start: validationStart, end: validationEnd };
 

@@ -267,14 +267,15 @@ test("archive to real worker to scheduler honors short windows and retires under
     const service = new FactorMiningService(e, async job => {
       const mined = await runFactorWorker({ ...job, root });
       assert.deepEqual(mined.windows, factorWindows(config));
-      assert.equal(mined.trials, factorCandidates().length);
+      assert.equal(mined.trials, 0, "missing coverage must not be counted as an evaluated search");
+      assert.equal(mined.diagnostics?.kline_stats_short.rejectionStage, "data");
       return mined;
     }, () => now);
     await service.tick();
     assert.equal(e.getFactorMiningState().lastError, undefined, "insufficient samples is a completed rejection, not a worker failure");
     assert.equal(e.getFactorMiningState().nextRunAt, now + config.refreshMinutes * M);
     assert.equal(e.getFactorMiningState().sides.SHORT.active, undefined);
-    assert.match(e.getFactorMiningState().sides.SHORT.reason, /样本不足/);
+    assert.match(e.getFactorMiningState().sides.SHORT.reason, /数据覆盖不足/);
     assert.equal(e.factorEntryAllowed("SHORT", now), false);
   } finally {
     clearTimeout((e as any).saveTimeout);
@@ -302,7 +303,7 @@ test("rolling time ranges are short, disjoint, configurable and advance with new
   assert.equal(ranges.holdout.end, now);
   assert.equal(factorRanges(now + 15 * M).train.start - ranges.train.start, 15 * M);
   assert.equal((factorRanges(now, { trainingMinutes: 600 }).train.end - factorRanges(now, { trainingMinutes: 600 }).train.start) / M, 600);
-  assert.ok(factorCandidates().every(c => c.holdMinutes <= 45 && c.cooldownMinutes === c.holdMinutes));
+  assert.ok(factorCandidates().every(c => c.holdMinutes <= 60 && (c.cooldownMinutes === c.holdMinutes || c.cooldownMinutes === 20)));
   assert.equal(DEFAULTS.refreshMinutes, 15);
   assert.equal(DEFAULTS.validForMinutes, 120);
 });

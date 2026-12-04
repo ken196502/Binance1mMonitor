@@ -43,7 +43,7 @@ export class StrategyEngine {
     this.results = [];
     if (!monitor.bar) return matches;
     for (const strategy of this.definitions) {
-      const observation = strategy.observation && monitor.bar.time + 60_000 <= now && monitor.bars.length >= strategy.minBars
+      const observation = strategy.observation && monitor.bar.time + 60_000 <= now && monitor.barCount >= strategy.minBars
         ? this.getWatch(strategy.id).observe(monitor.ticker.symbol, monitor.bars, strategy.observation, now) : undefined;
       const shouldAvoidBigBull = strategy.avoidBigBull1m ?? (strategy.side === "SHORT");
       const avoidBars = strategy.avoidBigBull1mBars ?? 120;
@@ -51,7 +51,7 @@ export class StrategyEngine {
       let result: { pass: boolean; failedReason?: string };
       if (!strategy.enabled) result = { pass: false, failedReason: "策略已关闭" };
       else if (monitor.bar.time + 60_000 > now) result = { pass: false, failedReason: "K线尚未收盘" };
-      else if (monitor.bars.length < strategy.minBars) result = { pass: false, failedReason: `连续K线不足 ${strategy.minBars} 根` };
+      else if (monitor.barCount < strategy.minBars) result = { pass: false, failedReason: `连续K线不足 ${strategy.minBars} 根` };
       else if (!eligible(strategy)) result = { pass: false, failedReason: "仓位或因子验证暂不允许入场" };
       else if ((this.consumedBars.get(`${strategy.id}:${monitor.ticker.symbol}`) ?? -Infinity) >= monitor.bar.time) result = { pass: false, failedReason: "本根信号已执行" };
       else if ((this.cooldowns.get(`${strategy.cooldownGroup ?? strategy.id}:${monitor.ticker.symbol}`) ?? 0) > now) result = { pass: false, failedReason: "冷却中" };
