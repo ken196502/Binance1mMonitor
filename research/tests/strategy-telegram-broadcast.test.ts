@@ -183,7 +183,7 @@ test("Telegram broadcasts for factor training start and applying new strategy pa
         // 模拟 worker 快速失败
         throw new Error("近期行情或实际榜单不足/过期，等待归档积累");
       },
-      () => now + 16 * 60_000,
+      () => now + ((engine.getConfig().factorMining?.refreshMinutes ?? 30) + 1) * 60_000,
     );
 
     await assert.doesNotReject(async () => {

@@ -20,11 +20,11 @@ export interface NormalizedFactorMiningConfig extends FactorWindows, FactorWindo
 }
 export const DEFAULT_FACTOR_MINING: NormalizedFactorMiningConfig = {
   enabled: true,
-  refreshMinutes: 15,
-  validForMinutes: 120, // 因子最多使用 2 小时 (120 分钟)
-  trainingMinutes: 1440, // 默认 24 小时训练 (-28h ~ -4h)
-  validationMinutes: 120, // 默认 120 分钟验证 (-4h ~ -2h, 覆盖 -4, -3 小时)
-  holdoutMinutes: 120, // 默认 120 分钟留出 (-2h ~ 0h, 覆盖 -2 和 -1 小时)
+  refreshMinutes: 30,
+  validForMinutes: 180, // 因子最多使用 3 小时 (180 分钟)
+  trainingMinutes: 1440, // 默认 24 小时训练 (-36h ~ -12h)
+  validationMinutes: 360, // 默认 6 小时验证 (-12h ~ -6h，满足 8 笔验证门槛)
+  holdoutMinutes: 360, // 默认 6 小时留出 (-6h ~ 0h，满足 5 笔留出门槛)
 };
 export function factorWindows(config: Partial<FactorWindows & FactorWindowOptions> = {}): FactorWindows & FactorWindowOptions {
   return {

@@ -310,7 +310,7 @@ test("FactorMiningService discovers while healthy and retains immediate fault re
   assert.equal(runCount, 2, "mining immediately triggered on strategy stop");
   assert.equal(jobTarget, "streak", "mined specifically for faulted strategy");
   assert.equal(engine.isStrategyFaulted("streak"), false, "strategy resumed after successful re-mining");
-  clock += 15 * 60_000;
+  clock += (engine.getConfig().factorMining?.refreshMinutes ?? 30) * 60_000;
   await service.pollFaultedMining();
   assert.equal(runCount, 3, "targeted work cannot postpone the full discovery deadline");
   assert.equal(jobTarget, undefined);

@@ -19,7 +19,10 @@ import {
   appendSignalSnapshot,
   FEATURE_VERSION,
 } from "./features.ts";
-import { breakevenPrice, calcTradeReturn, FIRST_CLOSE_FRACTION, DEFAULT_MAX_POSITIONS, DEFAULT_MAX_PER_STRATEGY, orderMargin, summarizeDirections, getLeverageForWinRate } from "./trading-core.ts";
+import {
+  breakevenPrice, calcTradeReturn, FIRST_CLOSE_FRACTION, DEFAULT_MAX_POSITIONS, DEFAULT_MAX_PER_STRATEGY,
+  orderMargin, summarizeDirections, getLeverageForWinRate, capLeverageByStopLoss, MIN_TRADES_FOR_DYNAMIC_LEVERAGE,
+} from "./trading-core.ts";
 import { sendTelegramMessage, telegramConfigured, escapeHtml } from "./telegram.ts";
 import {
   STREAK_LIVE_DEFAULT_CONFIG,
@@ -596,19 +599,20 @@ export class PaperTradingEngine {
     }
   }
 
-  public getStrategyWinRate(strategyId?: string): number | null {
+  public getStrategyWinRate(strategyId?: string, minTrades = MIN_TRADES_FOR_DYNAMIC_LEVERAGE): number | null {
     if (!strategyId) return null;
 
-    // 1. 优先基于该策略在当前模拟盘中的真实平仓统计计算胜率
+    // 1. 优先基于该策略在当前模拟盘中的真实平仓统计计算胜率（须达到最小样本量，避免 1 胜 0 负即 100% 胜率拉满杠杆）
+    const resetAt = this.strategyResetAt.get(strategyId) ?? 0;
     const stratPositions = this.closedPositions.filter(
-      (p) => (p.signalType ?? "streak") === strategyId
+      (p) => (p.signalType ?? "streak") === strategyId && (p.closedAt ?? p.entryTime ?? 0) >= resetAt
     );
-    if (stratPositions.length > 0) {
+    if (stratPositions.length >= minTrades) {
       const wins = stratPositions.filter((p) => p.totalNetPnlUsdt > 0.001).length;
       return (wins / stratPositions.length) * 100;
     }
 
-    // 2. 若无平仓记录，检查该策略是否有因子挖掘验证通过的留出/训练胜率
+    // 2. 若样本不足，检查该策略是否有因子挖掘验证通过的留出/训练胜率
     const side = strategyId === "kline_stats_long" || strategyId === "w_bottom_divergence" ? "LONG" : "SHORT";
     const factorCandidate = this.factorMiningState?.sides?.[side]?.active;
     if (factorCandidate && (strategyId === `kline_stats_${side.toLowerCase()}` || strategyId === factorCandidate.id)) {
@@ -627,32 +631,38 @@ export class PaperTradingEngine {
   }
 
   public getLeverageForSignal(signalType?: PaperSignalType, exitParams?: PaperExitParams): number {
+    const stratExit = this.config.strategies?.find(s => s.id === signalType)?.exit;
+    const slPercent = exitParams?.stopLossPercent ?? exitParams?.stopLoss2Percent
+      ?? stratExit?.stopLossPercent ?? stratExit?.stopLoss2Percent;
+
     // A managed factor must trade the leverage that was actually replayed.
     if (this.config.factorMining?.enabled && signalType?.startsWith("kline_stats_")) {
       const side = signalType === "kline_stats_long" ? "LONG" : "SHORT";
       const active = this.factorMiningState.sides[side].active;
-      if (active) return exitParams?.leverage ?? active.config.leverage ?? 3;
+      if (active) {
+        return capLeverageByStopLoss(exitParams?.leverage ?? active.config.leverage ?? 3, slPercent);
+      }
     }
     const winRate = this.getStrategyWinRate(signalType);
+    let leverage: number;
     if (winRate !== null && winRate !== undefined && winRate > 0) {
-      return getLeverageForWinRate(winRate);
+      leverage = getLeverageForWinRate(winRate);
+    } else if (exitParams?.leverage !== undefined) {
+      leverage = exitParams.leverage;
+    } else if (stratExit?.leverage !== undefined) {
+      leverage = stratExit.leverage;
+    } else if (signalType === "streak") {
+      leverage = this.config.streakLeverage ?? 3;
+    } else if (signalType === "w_bottom_divergence") {
+      leverage = this.config.longLeverage ?? 3;
+    } else if (signalType === "kline_stats_long") {
+      leverage = this.config.klineStatsLongConfig?.leverage ?? this.config.longLeverage ?? 3;
+    } else if (signalType === "kline_stats_short") {
+      leverage = this.config.klineStatsShortConfig?.leverage ?? this.config.klineStatsLeverage ?? 3;
+    } else {
+      leverage = this.config.trendLeverage ?? this.config.leverage;
     }
-    if (exitParams?.leverage !== undefined) return exitParams.leverage;
-    const configured = this.config.strategies?.find(s => s.id === signalType)?.exit.leverage;
-    if (configured !== undefined) return configured;
-    if (signalType === "streak") {
-      return this.config.streakLeverage ?? 3;
-    }
-    if (signalType === "w_bottom_divergence") {
-      return this.config.longLeverage ?? 3;
-    }
-    if (signalType === "kline_stats_long") {
-      return this.config.klineStatsLongConfig?.leverage ?? this.config.longLeverage ?? 3;
-    }
-    if (signalType === "kline_stats_short") {
-      return this.config.klineStatsShortConfig?.leverage ?? this.config.klineStatsLeverage ?? 3;
-    }
-    return this.config.trendLeverage ?? this.config.leverage;
+    return capLeverageByStopLoss(leverage, slPercent);
   }
 
   public countPositionsByStrategy(type?: PaperSignalType): number {
@@ -2139,9 +2149,9 @@ export class PaperTradingEngine {
       ...this.config.factorMining,
       ...jobConfig,
     };
-    const trainMin = fm.trainingMinutes ?? 1440;
-    const valMin = fm.validationMinutes ?? 120;
-    const holdMin = fm.holdoutMinutes ?? 120;
+    const trainMin = fm.trainingMinutes ?? DEFAULT_FACTOR_MINING.trainingMinutes;
+    const valMin = fm.validationMinutes ?? DEFAULT_FACTOR_MINING.validationMinutes;
+    const holdMin = fm.holdoutMinutes ?? DEFAULT_FACTOR_MINING.holdoutMinutes;
     const totalMin = trainMin + valMin + holdMin;
     const takerBps = this.config.takerFeeBps ?? 5;
     const slipBps = this.config.slippageBps ?? 5;
@@ -2500,9 +2510,7 @@ export class PaperTradingEngine {
       config: {
         strategies: this.strategyEngine.getStrategies().map(s => {
           const winRate = this.getStrategyWinRate(s.id);
-          const leverage = winRate !== null && winRate !== undefined && winRate > 0
-            ? getLeverageForWinRate(winRate)
-            : (s.exit.leverage ?? 3);
+          const leverage = this.getLeverageForSignal(s.id as PaperSignalType, s.exit);
           return {
             ...s,
             winRate: winRate ?? (s as any).winRate,

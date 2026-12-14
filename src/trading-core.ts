@@ -15,22 +15,41 @@ export function calcTradeReturn(side: TradeSide, entry: number, exit: number, co
   return { grossPercent, feePercent, slippagePercent, netPercent: grossPercent - feePercent - slippagePercent };
 }
 
+export const MIN_TRADES_FOR_DYNAMIC_LEVERAGE = 10;
+export const MAX_SINGLE_TRADE_SL_ROE_PERCENT = 25;
+
 /**
- * 根据策略胜率动态计算开仓杠杆倍数:
- * - 超过 80% 胜率: 10x
- * - 超过 72% 胜率: 5x
- * - 超过 65% 胜率: 3x
- * - 65% 及以下胜率: 1x (不加杠杆防回撤)
+ * 根据策略胜率动态计算开仓杠杆倍数（上限 5x，防止高杠杆单笔止损爆仓）:
+ * - 超过 80% 胜率: 5x
+ * - 超过 72% 胜率: 3x
+ * - 超过 60% 胜率: 2x
+ * - 60% 及以下胜率: 1x (不加杠杆防回撤)
  * - 无胜率数据 / 未平仓过时使用 fallback (默认 3x)
  */
 export function getLeverageForWinRate(winRate?: number | null, fallback = 3): number {
   if (winRate === undefined || winRate === null || !Number.isFinite(winRate) || winRate <= 0) {
     return fallback;
   }
-  if (winRate > 80) return 10;
-  if (winRate > 72) return 5;
-  if (winRate > 65) return 3;
+  if (winRate > 80) return 5;
+  if (winRate > 72) return 3;
+  if (winRate > 60) return 2;
   return 1;
+}
+
+/**
+ * 按单笔止损幅度约束杠杆上限，避免宽止损 × 高杠杆导致单笔巨亏（如 7% SL × 10x = -70% ROE）。
+ */
+export function capLeverageByStopLoss(
+  leverage: number,
+  stopLossPercent?: number | null,
+  maxRiskRoePercent = MAX_SINGLE_TRADE_SL_ROE_PERCENT,
+): number {
+  if (!Number.isFinite(leverage) || leverage <= 1) return Math.max(1, Math.floor(leverage || 1));
+  if (stopLossPercent === undefined || stopLossPercent === null || !Number.isFinite(stopLossPercent) || stopLossPercent <= 0) {
+    return leverage;
+  }
+  const safeMax = Math.max(1, Math.floor(maxRiskRoePercent / stopLossPercent));
+  return Math.min(leverage, safeMax);
 }
 
 /** The remaining leg breaks even after both entry and exit costs. */

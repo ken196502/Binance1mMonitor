@@ -293,19 +293,19 @@ test("worker cancellation terminates the owned process", async () => {
 test("rolling time ranges are short, disjoint, configurable and advance with new data", () => {
   const ranges = factorRanges(now);
   assert.equal((ranges.train.end - ranges.train.start) / M, 1440);
-  assert.equal((ranges.validation.end - ranges.validation.start) / M, 120);
-  assert.equal((ranges.holdout.end - ranges.holdout.start) / M, 120);
-  assert.equal(ranges.train.start, now - 28 * 60 * M);
-  assert.equal(ranges.train.end, now - 4 * 60 * M);
-  assert.equal(ranges.validation.start, now - 4 * 60 * M);
-  assert.equal(ranges.validation.end, now - 2 * 60 * M);
-  assert.equal(ranges.holdout.start, now - 2 * 60 * M);
+  assert.equal((ranges.validation.end - ranges.validation.start) / M, 360);
+  assert.equal((ranges.holdout.end - ranges.holdout.start) / M, 360);
+  assert.equal(ranges.train.start, now - 36 * 60 * M);
+  assert.equal(ranges.train.end, now - 12 * 60 * M);
+  assert.equal(ranges.validation.start, now - 12 * 60 * M);
+  assert.equal(ranges.validation.end, now - 6 * 60 * M);
+  assert.equal(ranges.holdout.start, now - 6 * 60 * M);
   assert.equal(ranges.holdout.end, now);
   assert.equal(factorRanges(now + 15 * M).train.start - ranges.train.start, 15 * M);
   assert.equal((factorRanges(now, { trainingMinutes: 600 }).train.end - factorRanges(now, { trainingMinutes: 600 }).train.start) / M, 600);
   assert.ok(factorCandidates().every(c => c.holdMinutes <= 60 && (c.cooldownMinutes === c.holdMinutes || c.cooldownMinutes === 20)));
-  assert.equal(DEFAULTS.refreshMinutes, 15);
-  assert.equal(DEFAULTS.validForMinutes, 120);
+  assert.equal(DEFAULTS.refreshMinutes, 30);
+  assert.equal(DEFAULTS.validForMinutes, 180);
 });
 
 test("bad very old regimes do not block a factor validated entirely on the current short window", () => {
@@ -387,11 +387,11 @@ test("merged window limits are validated atomically and stored window preference
   try {
     const file = path.join(dir, "state.json");
     const e = new PaperTradingEngine({ storageFile: file }); engines.push(e);
-    e.updateConfig({ factorMining: { ...DEFAULTS, trainingMinutes: 3900, refreshMinutes: 30, validForMinutes: 120 } });
+    e.updateConfig({ factorMining: { ...DEFAULTS, trainingMinutes: 3500, refreshMinutes: 30, validForMinutes: 120 } });
     const before = e.getConfig();
     // The patch alone fits, but together with the retained training window it exceeds 72 h.
     assert.throws(() => e.updateConfig({ marginPercent: 10, factorMining: {
-      enabled: true, refreshMinutes: 30, validForMinutes: 120, validationMinutes: 400,
+      enabled: true, refreshMinutes: 30, validForMinutes: 120, validationMinutes: 500,
     } }), /72 小时/);
     assert.deepEqual(e.getConfig(), before);
     e.saveState();

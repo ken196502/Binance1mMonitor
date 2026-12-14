@@ -943,26 +943,25 @@ test("PaperTradingEngine: updateConfig dynamically updates nested sub-strategy p
   assert.equal(updated.streakConfig?.divergenceLookbackMax, 25);
 });
 
-test("getLeverageForWinRate: dynamically maps strategy win rate to leverage tiers", async () => {
-  const { getLeverageForWinRate } = await import("../../src/trading-core.ts");
+test("getLeverageForWinRate & capLeverageByStopLoss: safely map win rate and cap single-trade SL risk", async () => {
+  const { getLeverageForWinRate, capLeverageByStopLoss } = await import("../../src/trading-core.ts");
 
-  // > 80% -> 10x
-  assert.equal(getLeverageForWinRate(81), 10);
-  assert.equal(getLeverageForWinRate(85), 10);
-  assert.equal(getLeverageForWinRate(100), 10);
+  // > 80% -> 5x (capped at 5x, never 10x)
+  assert.equal(getLeverageForWinRate(81), 5);
+  assert.equal(getLeverageForWinRate(85), 5);
+  assert.equal(getLeverageForWinRate(100), 5);
 
-  // > 72% -> 5x
-  assert.equal(getLeverageForWinRate(72.5), 5);
-  assert.equal(getLeverageForWinRate(75), 5);
-  assert.equal(getLeverageForWinRate(80), 5);
+  // > 72% -> 3x
+  assert.equal(getLeverageForWinRate(72.5), 3);
+  assert.equal(getLeverageForWinRate(75), 3);
+  assert.equal(getLeverageForWinRate(80), 3);
 
-  // > 65% -> 3x
-  assert.equal(getLeverageForWinRate(66), 3);
-  assert.equal(getLeverageForWinRate(70), 3);
-  assert.equal(getLeverageForWinRate(72), 3);
+  // > 60% -> 2x
+  assert.equal(getLeverageForWinRate(61), 2);
+  assert.equal(getLeverageForWinRate(65), 2);
+  assert.equal(getLeverageForWinRate(72), 2);
 
-  // <= 65% -> 1x
-  assert.equal(getLeverageForWinRate(65), 1);
+  // <= 60% -> 1x
   assert.equal(getLeverageForWinRate(60), 1);
   assert.equal(getLeverageForWinRate(50), 1);
 
@@ -970,9 +969,16 @@ test("getLeverageForWinRate: dynamically maps strategy win rate to leverage tier
   assert.equal(getLeverageForWinRate(undefined), 3);
   assert.equal(getLeverageForWinRate(null), 3);
   assert.equal(getLeverageForWinRate(0), 3);
+
+  // Stop-loss risk cap: leverage * SL% <= 25%
+  assert.equal(capLeverageByStopLoss(10, 7), 3);
+  assert.equal(capLeverageByStopLoss(5, 7), 3);
+  assert.equal(capLeverageByStopLoss(5, 5), 5);
+  assert.equal(capLeverageByStopLoss(3, 4), 3);
+  assert.equal(capLeverageByStopLoss(5, undefined), 5);
 });
 
-test("PaperTradingEngine: opens positions with leverage correlated with strategy win rate", () => {
+test("PaperTradingEngine: requires min trades for dynamic leverage and caps wide-SL strategies", () => {
   const engine = new PaperTradingEngine({ storageFile: null });
   const dummySignal = {
     candle: { time: 1000, open: 10, high: 10.5, low: 9.8, close: 10.2, volume: 100 },
@@ -994,36 +1000,39 @@ test("PaperTradingEngine: opens positions with leverage correlated with strategy
   });
   assert.equal(p1.leverage, 3, "New strategy with no history defaults to 3x");
 
-  // 2. Simulate 4 winning trades and 1 losing trade for streak (80% win rate -> > 72% -> 5x)
-  // Let's close p1 with profit and inject closed positions
+  // 2. Small sample (< 10 trades, e.g. 1 win / 1 trade = 100%) must NOT spike leverage
   const now = 2000;
-  const closed = [
-    { side: "SHORT" as const, signalType: "strat_high", totalNetPnlUsdt: 1.5 },
-    { side: "SHORT" as const, signalType: "strat_high", totalNetPnlUsdt: 2.0 },
-    { side: "SHORT" as const, signalType: "strat_high", totalNetPnlUsdt: 0.8 },
-    { side: "SHORT" as const, signalType: "strat_high", totalNetPnlUsdt: 1.2 },
-    { side: "SHORT" as const, signalType: "strat_high", totalNetPnlUsdt: -0.5 }, // 4 wins / 5 trades = 80%
-    { side: "SHORT" as const, signalType: "strat_super", totalNetPnlUsdt: 1.0 },
-    { side: "SHORT" as const, signalType: "strat_super", totalNetPnlUsdt: 1.0 },
-    { side: "SHORT" as const, signalType: "strat_super", totalNetPnlUsdt: 1.0 },
-    { side: "SHORT" as const, signalType: "strat_super", totalNetPnlUsdt: 1.0 },
-    { side: "SHORT" as const, signalType: "strat_super", totalNetPnlUsdt: 1.0 },
-    { side: "SHORT" as const, signalType: "strat_super", totalNetPnlUsdt: -0.5 }, // 5 wins / 6 trades = 83.3% > 80% -> 10x
-    { side: "SHORT" as const, signalType: "strat_low", totalNetPnlUsdt: -1.0 },
-    { side: "SHORT" as const, signalType: "strat_low", totalNetPnlUsdt: 1.0 }, // 1 win / 2 trades = 50% <= 65% -> 1x
+  const makeTrades = (signalType: string, wins: number, losses: number) => [
+    ...Array.from({ length: wins }, () => ({ side: "SHORT" as const, signalType, totalNetPnlUsdt: 1.0, closedAt: now })),
+    ...Array.from({ length: losses }, () => ({ side: "SHORT" as const, signalType, totalNetPnlUsdt: -0.5, closedAt: now })),
   ];
-  (engine as any).closedPositions = closed;
+  (engine as any).closedPositions = [
+    ...makeTrades("strat_small", 1, 0),    // 1/1 = 100% but < 10 trades -> null (fallback 3x)
+    ...makeTrades("strat_high", 8, 2),     // 8/10 = 80% -> 3x (> 72%)
+    ...makeTrades("strat_super", 9, 1),    // 9/10 = 90% -> 5x (> 80%)
+    ...makeTrades("strat_low", 5, 5),      // 5/10 = 50% -> 1x (<= 60%)
+    ...makeTrades("hourly_suppression", 9, 1), // 90% win rate -> 5x, but 7% SL caps to 3x
+  ];
+
+  assert.equal(engine.getStrategyWinRate("strat_small"), null, "< 10 trades does not trigger live win rate");
+  assert.equal(engine.getLeverageForSignal("strat_small" as any), 3, "< 10 trades keeps default 3x");
 
   assert.equal(engine.getStrategyWinRate("strat_high"), 80);
-  assert.equal(engine.getLeverageForSignal("strat_high" as any), 5, "80% win rate gets 5x (> 72%)");
+  assert.equal(engine.getLeverageForSignal("strat_high" as any), 3, "80% win rate gets 3x (> 72%)");
 
-  assert.ok(engine.getStrategyWinRate("strat_super")! > 80);
-  assert.equal(engine.getLeverageForSignal("strat_super" as any), 10, "83.3% win rate gets 10x (> 80%)");
+  assert.equal(engine.getStrategyWinRate("strat_super"), 90);
+  assert.equal(engine.getLeverageForSignal("strat_super" as any), 5, "90% win rate gets 5x (capped, never 10x)");
 
   assert.equal(engine.getStrategyWinRate("strat_low"), 50);
-  assert.equal(engine.getLeverageForSignal("strat_low" as any), 1, "50% win rate gets 1x (<= 65%)");
+  assert.equal(engine.getLeverageForSignal("strat_low" as any), 1, "50% win rate gets 1x (<= 60%)");
 
-  // Opening new positions will use these dynamically calculated leverages
+  assert.equal(
+    engine.getLeverageForSignal("hourly_suppression", { holdMinutes: 45, stopLossPercent: 7 }),
+    3,
+    "7% stop-loss caps leverage to 3x even at 90% win rate",
+  );
+
+  // Opening new positions uses the safely capped leverages
   const pSuper = engine.openPosition({
     symbol: "SUPERUSDT",
     dayChangePercent: 20,
@@ -1032,7 +1041,7 @@ test("PaperTradingEngine: opens positions with leverage correlated with strategy
     signalType: "strat_super" as any,
     signal: dummySignal,
   });
-  assert.equal(pSuper.leverage, 10, "Opens with 10x leverage");
+  assert.equal(pSuper.leverage, 5, "Opens with 5x leverage");
 
   const pLow = engine.openPosition({
     symbol: "LOWUSDT",
@@ -1043,4 +1052,8 @@ test("PaperTradingEngine: opens positions with leverage correlated with strategy
     signal: dummySignal,
   });
   assert.equal(pLow.leverage, 1, "Opens with 1x leverage");
+
+  // Summary reported leverage matches execution leverage
+  const summaryStrat = engine.getSummary().config?.strategies?.find(s => s.id === "hourly_suppression");
+  assert.equal(summaryStrat?.exit.leverage, engine.getLeverageForSignal("hourly_suppression", summaryStrat?.exit));
 });
