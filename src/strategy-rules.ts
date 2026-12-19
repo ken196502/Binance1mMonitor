@@ -6,11 +6,101 @@ export interface FeatureCondition {
   op: ">=" | "<=" | "==" | "!=" | ">" | "<" | "in" | "contains";
   value: FeatureOperand;
 }
-export type FeatureRule = FeatureCondition | { all: FeatureRule[] } | { any: FeatureRule[] };
+export interface LinearScoreTerm {
+  field: string;
+  weight: number;
+  mean?: number;
+  std?: number;
+  clipMin?: number;
+  clipMax?: number;
+  defaultValue?: number;
+}
+export interface LinearScoreModel {
+  type: "linear";
+  bias: number;
+  sigmoid?: boolean;
+  terms: LinearScoreTerm[];
+}
+export interface TreeNode {
+  leaf?: number;
+  field?: string;
+  threshold?: number;
+  left?: number;
+  right?: number;
+  missing?: "left" | "right";
+}
+export interface GbdtScoreModel {
+  type: "gbdt";
+  baseScore: number;
+  sigmoid?: boolean;
+  trees: TreeNode[][];
+}
+export type ScoreModel = LinearScoreModel | GbdtScoreModel;
+export interface ScoreRule {
+  score: {
+    model: ScoreModel;
+    op: ">=" | "<=" | ">" | "<";
+    threshold: number;
+  };
+}
+export type FeatureRule = FeatureCondition | ScoreRule | { all: FeatureRule[] } | { any: FeatureRule[] };
 export const ref = (field: string, scale?: number): { field: string; scale?: number } => ({ field, ...(scale === undefined ? {} : { scale }) });
 export const rule = (field: string, op: FeatureCondition["op"], value: FeatureOperand): FeatureCondition => ({ field, op, value });
 export const all = (...rules: FeatureRule[]): FeatureRule => ({ all: rules });
 export const any = (...rules: FeatureRule[]): FeatureRule => ({ any: rules });
+
+const readNumericFeature = (read: (field: string) => unknown, field: string): number => {
+  const v = read(field);
+  if (typeof v === "number") return Number.isFinite(v) ? v : Number.NaN;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  return Number.NaN;
+};
+
+const applySigmoid = (raw: number): number => {
+  const clamped = Math.max(-60, Math.min(60, raw));
+  return 1 / (1 + Math.exp(-clamped));
+};
+
+export function evaluateScoreModel(model: ScoreModel, read: (field: string) => unknown): number {
+  let raw = 0;
+  if (model.type === "linear") {
+    raw = model.bias;
+    for (const term of model.terms) {
+      let x = readNumericFeature(read, term.field);
+      if (!Number.isFinite(x)) {
+        if (term.defaultValue !== undefined) x = term.defaultValue;
+        else return Number.NaN;
+      }
+      if (term.clipMin !== undefined && x < term.clipMin) x = term.clipMin;
+      if (term.clipMax !== undefined && x > term.clipMax) x = term.clipMax;
+      if (term.mean !== undefined) x -= term.mean;
+      if (term.std !== undefined && term.std > 0) x /= term.std;
+      raw += x * term.weight;
+    }
+  } else {
+    raw = model.baseScore;
+    for (const tree of model.trees) {
+      let idx = 0;
+      let steps = 0;
+      while (steps < 16) {
+        const node = tree[idx];
+        if (!node) return Number.NaN;
+        if (node.leaf !== undefined) {
+          raw += node.leaf;
+          break;
+        }
+        const x = readNumericFeature(read, node.field!);
+        if (!Number.isFinite(x)) {
+          idx = node.missing === "right" ? node.right! : node.left!;
+        } else {
+          idx = x <= node.threshold! ? node.left! : node.right!;
+        }
+        steps++;
+      }
+    }
+  }
+  return model.sigmoid === false ? raw : applySigmoid(raw);
+}
 
 export interface RuleResult { pass: boolean; failedReason?: string }
 export function evaluateRules(rules: FeatureRule, read: (field: string) => unknown): RuleResult {
@@ -21,6 +111,20 @@ export function evaluateRules(rules: FeatureRule, read: (field: string) => unkno
   if ("any" in rules) {
     const results = rules.any.map(child => evaluateRules(child, read));
     return results.some(result => result.pass) ? { pass: true } : { pass: false, failedReason: results.map(r => r.failedReason).join(" 或 ") };
+  }
+  if ("score" in rules) {
+    const { model, op, threshold } = rules.score;
+    const score = evaluateScoreModel(model, read);
+    let pass = false;
+    if (Number.isFinite(score)) {
+      switch (op) {
+        case ">=": pass = score >= threshold; break;
+        case "<=": pass = score <= threshold; break;
+        case ">": pass = score > threshold; break;
+        case "<": pass = score < threshold; break;
+      }
+    }
+    return pass ? { pass } : { pass, failedReason: `模型打分 ${Number.isFinite(score) ? score.toFixed(4) : "NaN"} ${op} ${threshold} 未满足` };
   }
   const actual = read(rules.field);
   let expected: unknown = rules.value;
@@ -97,6 +201,50 @@ export function validateRules(value: unknown, depth = 0): asserts value is Featu
     if (Object.keys(r).length !== 1 || !Array.isArray(r[key]) || r[key].length === 0 || r[key].length > 100) throw new Error("条件组合需要 1~100 条规则");
     r[key].forEach(v => validateRules(v, depth + 1));
     return;
+  }
+  if ("score" in r) {
+    if (Object.keys(r).length !== 1 || !r.score || typeof r.score !== "object" || Array.isArray(r.score)) throw new Error("模型打分规则格式错误");
+    const sc = r.score as Record<string, unknown>;
+    if (![">=", "<=", ">", "<"].includes(String(sc.op))) throw new Error(`模型打分不支持的操作符: ${sc.op}`);
+    if (typeof sc.threshold !== "number" || !Number.isFinite(sc.threshold)) throw new Error("模型打分阈值无效");
+    const m = sc.model as Record<string, unknown>;
+    if (!m || typeof m !== "object" || Array.isArray(m)) throw new Error("缺少模型定义");
+    if (m.sigmoid !== undefined && typeof m.sigmoid !== "boolean") throw new Error("模型 sigmoid 开关无效");
+    if (m.type === "linear") {
+      if (typeof m.bias !== "number" || !Number.isFinite(m.bias)) throw new Error("线性模型 bias 无效");
+      if (!Array.isArray(m.terms) || m.terms.length === 0 || m.terms.length > 64) throw new Error("线性模型需要 1~64 项特征");
+      for (const term of m.terms as Record<string, unknown>[]) {
+        if (!term || typeof term !== "object" || typeof term.field !== "string" || !isFeatureField(term.field)) throw new Error(`线性模型特征无效: ${term?.field}`);
+        if (typeof term.weight !== "number" || !Number.isFinite(term.weight)) throw new Error("线性模型权重无效");
+        for (const k of ["mean", "std", "clipMin", "clipMax", "defaultValue"] as const) {
+          if (term[k] !== undefined && (typeof term[k] !== "number" || !Number.isFinite(term[k] as number))) throw new Error(`线性模型参数 ${k} 无效`);
+        }
+        if (term.std !== undefined && (term.std as number) <= 0) throw new Error("线性模型 std 必须大于 0");
+      }
+      return;
+    }
+    if (m.type === "gbdt") {
+      if (typeof m.baseScore !== "number" || !Number.isFinite(m.baseScore)) throw new Error("GBDT 模型 baseScore 无效");
+      if (!Array.isArray(m.trees) || m.trees.length === 0 || m.trees.length > 40) throw new Error("GBDT 模型需要 1~40 棵树");
+      for (const tree of m.trees as Record<string, unknown>[][]) {
+        if (!Array.isArray(tree) || tree.length === 0 || tree.length > 63) throw new Error("单棵决策树节点数须在 1~63 之间");
+        for (let idx = 0; idx < tree.length; idx++) {
+          const node = tree[idx];
+          if (!node || typeof node !== "object") throw new Error("树节点格式错误");
+          if (node.leaf !== undefined) {
+            if (typeof node.leaf !== "number" || !Number.isFinite(node.leaf)) throw new Error("叶子值无效");
+          } else {
+            if (typeof node.field !== "string" || !isFeatureField(node.field)) throw new Error(`树节点特征无效: ${node.field}`);
+            if (typeof node.threshold !== "number" || !Number.isFinite(node.threshold)) throw new Error("树节点阈值无效");
+            if (typeof node.left !== "number" || !Number.isInteger(node.left) || node.left <= idx || node.left >= tree.length) throw new Error("树左子节点下标越界或存在环");
+            if (typeof node.right !== "number" || !Number.isInteger(node.right) || node.right <= idx || node.right >= tree.length) throw new Error("树右子节点下标越界或存在环");
+            if (node.missing !== undefined && !["left", "right"].includes(String(node.missing))) throw new Error("树节点 missing 方向无效");
+          }
+        }
+      }
+      return;
+    }
+    throw new Error(`不支持的模型类型: ${String(m.type)}`);
   }
   if (Object.keys(r).some(k => !["field", "op", "value", "dimension"].includes(k)) || typeof r.field !== "string" || !isFeatureField(r.field)) throw new Error(`未知特征: ${r.field}`);
   if (![">=", "<=", "==", "!=", ">", "<", "in", "contains"].includes(String(r.op))) throw new Error(`不支持的操作符: ${r.op}`);

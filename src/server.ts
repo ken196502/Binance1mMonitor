@@ -36,6 +36,7 @@ import { LiveTradingEngine, readLiveConfig } from "./live-trading.ts";
 import { handleLiveTradingApi } from "./live-trading-api.ts";
 import type { LiveTradingSummary } from "./live-trading-types.ts";
 import { FactorMiningService } from "./factor-mining-service.ts";
+import { StrategyGateService } from "./strategy-gate-service.ts";
 import { persistFactorBoard, loadRecentCandlesFromDisk, pruneExpiredArchives, DEFAULT_RESEARCH_ROOT, DEFAULT_SIGNALS_DIR } from "./factor-data.ts";
 import type { Row, Status } from "./types.ts";
 
@@ -86,8 +87,13 @@ export interface SymbolCandleCache {
 
 const candleCache = new Map<string, SymbolCandleCache>();
 const factorMiningService = new FactorMiningService(paperTrading);
+const strategyGateService = new StrategyGateService(paperTrading);
 paperTrading.onStrategyStopped = (strategyId) => {
-  factorMiningService.triggerStrategyMining(strategyId);
+  if (strategyId.startsWith("disc_")) {
+    void strategyGateService.refresh(true);
+  } else {
+    factorMiningService.triggerStrategyMining(strategyId);
+  }
 };
 let liveTrading: LiveTradingEngine | null = null;
 let liveSetupError: string | null = null;
@@ -772,7 +778,11 @@ async function maybePruneArchives(
   if (lastPrunedUtcDay === currentUtcDay) return;
   lastPrunedUtcDay = currentUtcDay;
   try {
-    const pruneRes = await pruneExpiredArchives(root, KLINE_RETENTION_HOURS, now, extraDirs);
+    const archiveRetention = Number(process.env.ARCHIVE_RETENTION_HOURS);
+    const retentionHours = Number.isFinite(archiveRetention) && archiveRetention >= KLINE_RETENTION_HOURS
+      ? archiveRetention
+      : KLINE_RETENTION_HOURS;
+    const pruneRes = await pruneExpiredArchives(root, retentionHours, now, extraDirs);
     if (pruneRes.deletedFiles.length > 0) {
       console.log(`[storage] UTC 0点归档清理: 删除了 ${pruneRes.deletedFiles.length} 个过期日文件 (包含行情 K 线、板块快照与特征快照)`);
     }
@@ -1080,6 +1090,47 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (u.pathname === "/api/strategy-library" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, ...strategyGateService.getStatus() }));
+    return;
+  }
+
+  if (u.pathname === "/api/strategy-library/refresh" && req.method === "POST") {
+    try {
+      const decision = await strategyGateService.refresh(true);
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({
+        ok: true,
+        activatedIds: decision?.activatedIds ?? [],
+        deactivatedIds: decision?.deactivatedIds ?? [],
+        status: strategyGateService.getStatus(),
+      }));
+    } catch (err: any) {
+      res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }));
+    }
+    return;
+  }
+
+  const pinMatch = u.pathname.match(/^\/api\/strategy-library\/([^/]+)\/pin$/);
+  if (pinMatch && req.method === "POST") {
+    try {
+      const strategyId = decodeURIComponent(pinMatch[1]);
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const parsed = body.trim() ? JSON.parse(body) : {};
+      const pin = parsed.pin === "on" || parsed.pin === "off" ? parsed.pin : null;
+      await strategyGateService.setPin(strategyId, pin);
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true, strategyId, pin, status: strategyGateService.getStatus() }));
+    } catch (err: any) {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }));
+    }
+    return;
+  }
+
   if (u.pathname === "/api/paper-trading/mining" || u.pathname === "/api/factor-mining") {
     const state = paperTrading.getFactorMiningState();
     const config = paperTrading.getConfig().factorMining;
@@ -1211,10 +1262,11 @@ if (isMainModule) {
   process.on("unhandledRejection", (reason) => {
     console.error("[unhandledRejection] 未捕获的异步 Promise 异常:", reason);
   });
-  server.once("close", () => { factorMiningService.stop(); void liveTrading?.stop(); });
+  server.once("close", () => { factorMiningService.stop(); strategyGateService.stop(); void liveTrading?.stop(); });
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, async () => {
       factorMiningService.stop();
+      strategyGateService.stop();
       paperTrading.saveState();
       await liveTrading?.stop();
       process.exit(0);
@@ -1223,6 +1275,7 @@ if (isMainModule) {
   server.listen(PORT, () => {
     void liveTrading?.start();
     factorMiningService.start();
+    strategyGateService.start();
     void maybePruneArchives();
     const proxy = process.env.PROXY ?? process.env.BINANCE_PROXY ?? process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY ?? "(direct)";
     console.log(`Binance 1m MACD monitor (u本位合约) → http://localhost:${PORT}`);

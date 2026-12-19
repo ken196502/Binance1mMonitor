@@ -18,6 +18,9 @@
     "mine:peak-rebound": "tsx --env-file-if-exists=.env research/peak-rebound-miner.ts",
     "mine:strategy": "tsx scripts/mine-strategy.ts",
     "mine:framework": "tsx scripts/backtest-factor-framework.ts",
+    "discover:fetch": "tsx --env-file-if-exists=.env scripts/fetch-discovery-history.ts",
+    "discover:strategies": "tsx --env-file-if-exists=.env scripts/discover-strategies.ts",
+    "discover:backtest-gate": "tsx scripts/backtest-strategy-gate.ts",
     "deploy:strategy": "tsx scripts/deploy-strategy.ts",
     "test:browser": "npm run build && tsx scripts/test-browser-cdp.ts"
   },

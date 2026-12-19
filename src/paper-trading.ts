@@ -1,4 +1,5 @@
 import { normalizeFactorMiningConfig, factorWindows, factorWindowKey } from "./factor-settings.ts";
+import type { StrategyGateEvaluation } from "./strategy-gate.ts";
 import { all, rule, ref, evaluateRules } from "./strategy-rules.ts";
 import { StrategyEngine, type StrategyMatch, type StrategyMonitorResult } from "./strategy-engine.ts";
 import { StrategyFeatureMonitor } from "./strategy-features.ts";
@@ -583,6 +584,44 @@ export class PaperTradingEngine {
       this.notifyMinedFactorsApplied(result, appliedSides, now).catch(e =>
         console.error(`[paper-trading] TG 播报 [应用新因子参数] 失败:`, e)
       );
+    }
+  }
+
+  /** Apply dynamic activation/sleep rotation decisions from the discovered strategy library gate. */
+  public applyStrategyGateResult(decision: StrategyGateEvaluation, _now = Date.now()): void {
+    const baseStrategies = (this.config.strategies ?? []).filter(
+      s => !s.libraryId && s.origin !== "discovered_rule" && s.origin !== "discovered_model",
+    );
+    const merged = [...baseStrategies, ...decision.activeDefinitions];
+    this.config.strategies = merged;
+    this.strategyEngine.setStrategies(merged);
+
+    for (const deactivatedId of decision.deactivatedIds) {
+      for (const order of this.pendingOrders.values()) {
+        if (order.signalType === deactivatedId) {
+          this.cancelPendingOrder(order.symbol, "发现策略近期胜率滑落已转入休眠");
+        }
+      }
+    }
+
+    if (decision.activatedIds.length > 0 || decision.deactivatedIds.length > 0) {
+      this.scheduleSave();
+      const actLabels = decision.activatedIds.map(id => decision.state.entries[id]?.label ?? id);
+      const deactLabels = decision.deactivatedIds.map(id => decision.state.entries[id]?.label ?? id);
+      console.log(
+        `[strategy-gate] 🔄 策略库轮动更新 | 激活(${actLabels.length}): ${actLabels.join(", ") || "无"} | 休眠(${deactLabels.length}): ${deactLabels.join(", ") || "无"} | 当前库激活总数: ${decision.activeDefinitions.length}`,
+      );
+      if (telegramConfigured()) {
+        const lines = [
+          `🔄 <b>发现策略库近期轮动更新</b> (近 ${decision.state.lookbackHours}h 回放门控)`,
+        ];
+        if (actLabels.length > 0) lines.push(`• <b>新激活 (${actLabels.length})</b>: ${escapeHtml(actLabels.join(" / "))}`);
+        if (deactLabels.length > 0) lines.push(`• <b>转休眠 (${deactLabels.length})</b>: ${escapeHtml(deactLabels.join(" / "))}`);
+        lines.push(`• <b>当前活跃发现策略</b>: ${decision.activeDefinitions.length} 个`);
+        sendTelegramMessage(lines.join("\n")).catch(e =>
+          console.warn("[strategy-gate] 发送轮动通知异常:", (e as any)?.message ?? e),
+        );
+      }
     }
   }
 

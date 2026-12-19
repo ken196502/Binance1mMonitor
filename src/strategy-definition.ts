@@ -24,9 +24,15 @@ export interface StrategyDefinition {
   avoidBigBull1mGain?: number;
   /** 策略参考/实测胜率 % (0~100) */
   winRate?: number;
+  /** 策略来源: 手工预设 / 离线规则发现 / 离线模型发现 */
+  origin?: "preset" | "discovered_rule" | "discovered_model";
+  /** 关联的策略库条目 ID */
+  libraryId?: string;
+  /** 策略风格标签 */
+  regimeTag?: string;
 }
 export function validateStrategies(value: unknown): asserts value is StrategyDefinition[] {
-  if (!Array.isArray(value) || value.length > 50) throw new Error("strategies 必须是最多 50 个策略的数组");
+  if (!Array.isArray(value) || value.length > 100) throw new Error("strategies 必须是最多 100 个策略的数组");
   const ids = new Set<string>();
   for (const s of value) {
     if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("策略必须是对象");
@@ -45,6 +51,9 @@ export function validateStrategies(value: unknown): asserts value is StrategyDef
     if (s.avoidBigBull1mBars !== undefined) number(s.avoidBigBull1mBars, 1, 1440, "avoidBigBull1mBars", true);
     if (s.avoidBigBull1mGain !== undefined) number(s.avoidBigBull1mGain, 0.1, 100, "avoidBigBull1mGain");
     if (s.winRate !== undefined) number(s.winRate, 0, 100, "winRate");
+    if (s.origin !== undefined && !["preset", "discovered_rule", "discovered_model"].includes(s.origin)) throw new Error("策略来源 origin 无效");
+    if (s.libraryId !== undefined && (typeof s.libraryId !== "string" || s.libraryId.length > 120)) throw new Error("策略库 ID 无效");
+    if (s.regimeTag !== undefined && (typeof s.regimeTag !== "string" || s.regimeTag.length > 64)) throw new Error("策略风格标签无效");
     if (["kline_stats_long", "kline_stats_short"].includes(s.id) && s.factorManaged !== true) throw new Error("量化预设必须保留因子验证标记");
     if (s.factorManaged && s.id !== `kline_stats_${s.side.toLowerCase()}`) throw new Error("因子管理仅用于对应方向的量化预设");
     validateRules(s.entry);
