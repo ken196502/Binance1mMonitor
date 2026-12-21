@@ -19,6 +19,7 @@ export function selectFactorCandidates<T>(
   items: T[], evaluate: (item: T, stage: FactorStage) => FactorMetrics,
   identify: (item: T) => string, hasValidation = true,
   onEvaluated?: (row: SelectionRow<T>) => void, dataOK = true,
+  holdoutMinTrades: number = FACTOR_GATES.holdoutTrades,
 ) {
   const diagnostics: FactorSelectionDiagnostics = {
     trials: 0, trainPassed: 0, validationPassed: 0, holdoutChecked: 0, maxTrainTrades: 0,
@@ -60,7 +61,7 @@ export function selectFactorCandidates<T>(
   diagnostics.holdoutChecked = 1;
   best = { ...best, holdout: evaluate(best.item, "holdout") };
   onEvaluated?.(best);
-  if (!passesFactorMetrics(best.holdout!, FACTOR_GATES.holdoutTrades)) {
+  if (!passesFactorMetrics(best.holdout!, holdoutMinTrades)) {
     diagnostics.rejectionStage = "holdout";
     return { diagnostics, selected, reason: `候选在留出检验未达标（${best.holdout!.trades} 笔，胜率 ${best.holdout!.winRate.toFixed(1)}%）；不补选` };
   }

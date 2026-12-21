@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { factorWindows } from "../../src/factor-settings.ts";
 import { PaperTradingEngine } from "../../src/paper-trading.ts";
 import { FEATURE_VERSION } from "../../src/features.ts";
 import { FACTOR_POLICY_VERSION, type FactorMiningResult } from "../../src/factor-policy.ts";
@@ -416,3 +417,72 @@ test("mineFactors reports missing data separately from strategies with no signal
   assert.equal(res.diagnostics?.streak.rejectionStage, "data");
 });
 
+
+test("faulted strategy recovers immediately with 1 winning holdout trade and resets trade history window", () => {
+  const engine = new PaperTradingEngine({ storageFile: null });
+  const cfg = engine.getConfig();
+  const baseTime = now;
+
+  // Simulate 2 prior losing trades before fault
+  const oldTrade1 = {
+    id: "old_f1", symbol: "OLDF1", side: "SHORT" as const, leverage: 3, marginUsdt: 20, notionalUsdt: 60,
+    status: "CLOSED" as const, signalType: "streak" as const, entryTime: baseTime - 2000, closedAt: baseTime - 1500,
+    entryPrice: 100, currentPrice: 105, dayChangePercent: 20, amp30Percent: 8, streakCount: 2, upperShadowRatio: 0.1,
+    greenRatio: 0.8, consecutiveGreenBars: 5, tp1Percent: 3, sl1Percent: 5, tp1Price: 97, sl1Price: 105, sl2Percent: 6,
+    tp2Percent: 6, sl2Price: 106, tp2Price: 94, timeoutAt: baseTime, exits: [], remainingFraction: 0,
+    realizedNetPnlUsdt: -1.0, unrealizedNetPnlUsdt: 0, totalNetPnlUsdt: -1.0, roePercent: -5,
+  };
+  const oldTrade2 = { ...oldTrade1, id: "old_f2", symbol: "OLDF2", entryTime: baseTime - 1000, closedAt: baseTime - 500 };
+  (engine as any).closedPositions = [oldTrade2, oldTrade1];
+
+  const oneTradeHoldout = {
+    trades: 1, wins: 1, winRate: 100, wilsonLow: 20.6,
+    grossProfit: 2.0, grossLoss: 0, profitFactor: null, netPercent: 2.0, avgNetPercent: 2.0,
+  };
+  const fullPass = {
+    trades: 10, wins: 8, winRate: 80, wilsonLow: 49.0,
+    grossProfit: 16, grossLoss: 4, profitFactor: 4, netPercent: 12, avgNetPercent: 1.2,
+  };
+  const minedResult: FactorMiningResult = {
+    windows: factorWindows(cfg.factorMining),
+    policyVersion: FACTOR_POLICY_VERSION,
+    featureVersion: FEATURE_VERSION,
+    dataAsOf: baseTime,
+    datasetHash: "fault-fast-recover",
+    trials: 1,
+    targetStrategyId: "streak",
+    faultedTarget: true,
+    costs: { takerFeeBps: cfg.takerFeeBps, slippageBps: cfg.slippageBps },
+    sides: { LONG: { reason: "非本轮目标" }, SHORT: { reason: "非本轮目标" } },
+    strategies: {
+      streak: {
+        reason: "训练、验证与一次留出检验通过",
+        candidate: {
+          strategyId: "streak",
+          config: { minHighChange24h: 20, ampDivisor: 10, minStreakCount: 2, holdMinutes: 15, exitX: 50, exitN: 1.5, exitM: 3.0, leverage: 3 },
+          train: fullPass,
+          validation: fullPass,
+          holdout: oneTradeHoldout,
+        },
+      },
+    },
+  };
+
+  // Non-faulted strategy MUST still reject 1-trade holdout
+  assert.throws(() => engine.applyMinedFactors(minedResult, baseTime, "streak"), /未达到验证门槛/);
+
+  // Faulted strategy recovers immediately with 1 winning holdout trade
+  engine.stopStrategy("streak", "连续亏损2笔", 2, 2, 0, -2, baseTime);
+  assert.equal(engine.isStrategyFaulted("streak"), true);
+  engine.applyMinedFactors(minedResult, baseTime + 1000, "streak");
+  assert.equal(engine.isStrategyFaulted("streak"), false);
+
+  // Subsequent single loss after recovery must NOT re-fault immediately (resetAt moved to baseTime + 1000)
+  const newLoss = {
+    ...oldTrade1, id: "new_after_recover", symbol: "NEWF1",
+    entryTime: baseTime + 2000, closedAt: baseTime + 3000, totalNetPnlUsdt: -0.8,
+  };
+  (engine as any).closedPositions.unshift(newLoss);
+  (engine as any).checkStrategyHealth(newLoss);
+  assert.equal(engine.isStrategyFaulted("streak"), false);
+});

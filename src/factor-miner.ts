@@ -11,6 +11,7 @@ import {
   streakPreset, hourlyPreset, deepReboundPreset, reboundPreset, wBottomPreset,
 } from "./strategy-presets.ts";
 import {
+  FACTOR_GATES,
   FACTOR_POLICY_VERSION,
   type FactorCandidate, type FactorMiningResult, type FactorSide,
 } from "./factor-policy.ts";
@@ -204,6 +205,7 @@ export function mineFactors(
   windows?: Partial<FactorWindows>,
   targetStrategyId?: string,
   onEvaluated?: (family: string, row: SelectionRow<ReplayStrategy | PresetCandidateItem>) => void,
+  holdoutMinTrades: number = FACTOR_GATES.holdoutTrades,
 ): FactorMiningResult {
   const ranges = factorRanges(data.dataAsOf, windows);
   const evaluate = createFactorEvaluator(data, costs);
@@ -230,7 +232,7 @@ export function mineFactors(
     const selection = selectFactorCandidates(items,
       (c, stage) => evaluate("definition" in c ? c.definition : c, ranges[stage]).metrics,
       c => "definition" in c ? `${family}:${items.indexOf(c)}` : c.id,
-      hasValidation, row => onEvaluated?.(family, row), dataOK);
+      hasValidation, row => onEvaluated?.(family, row), dataOK, holdoutMinTrades);
     result.trials += selection.diagnostics.trials;
     result.diagnostics![family] = selection.diagnostics;
     const selected = selection.selected;

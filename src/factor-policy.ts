@@ -47,6 +47,7 @@ export interface FactorMiningResult {
   sides: Record<FactorSide, { candidate?: FactorCandidate; reason: string }>;
   strategies?: Record<string, { candidate?: StrategyMiningCandidate; reason: string }>;
   targetStrategyId?: string;
+  faultedTarget?: boolean;
   diagnostics?: Record<string, FactorSelectionDiagnostics>;
   coverage?: Record<string, FactorCoverage>;
   timings?: {
@@ -170,15 +171,23 @@ export function passesFactorMetrics(metrics: FactorMetrics, minTrades: number, c
     metrics.avgNetPercent >= FACTOR_GATES.avgNetPercent && metrics.grossProfit > 0 && metrics.grossLoss >= 0 &&
     metrics.grossProfit >= metrics.grossLoss * FACTOR_GATES.profitFactor && (!confidence || metrics.wilsonLow >= FACTOR_GATES.validationWilsonLow);
 }
-export function passesFactorEvidence(candidate: Pick<FactorCandidate, "train" | "validation" | "holdout">, validationRequired = true): boolean {
+export function passesFactorEvidence(
+  candidate: Pick<FactorCandidate, "train" | "validation" | "holdout">,
+  validationRequired = true,
+  holdoutMinTrades: number = FACTOR_GATES.holdoutTrades,
+): boolean {
   return passesFactorMetrics(candidate.train, FACTOR_GATES.trainTrades) &&
     (candidate.validation ? passesFactorMetrics(candidate.validation, FACTOR_GATES.validationTrades, true) : !validationRequired) &&
-    passesFactorMetrics(candidate.holdout, FACTOR_GATES.holdoutTrades);
+    passesFactorMetrics(candidate.holdout, holdoutMinTrades);
 }
-export function passesFactorCandidate(candidate: FactorCandidate, validationRequired = true): boolean {
+export function passesFactorCandidate(
+  candidate: FactorCandidate,
+  validationRequired = true,
+  holdoutMinTrades: number = FACTOR_GATES.holdoutTrades,
+): boolean {
   const lev = candidate.config.leverage;
   const validLeverage = lev === undefined || [1, 2, 3, 5, 10].includes(lev);
-  return validLeverage && passesFactorEvidence(candidate, validationRequired);
+  return validLeverage && passesFactorEvidence(candidate, validationRequired, holdoutMinTrades);
 }
 /** Stable comparison also invalidates approval after manual parameter edits. */
 export function factorConfigKey(value: object): string {

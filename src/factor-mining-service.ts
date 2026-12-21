@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { PaperTradingEngine } from "./paper-trading.ts";
 import { MINUTE_MS, factorConfigKey, type FactorMiningResult, type FactorMiningRunRecord } from "./factor-policy.ts";
 
-export interface FactorJob { now: number; costs: FactorMiningResult["costs"]; config?: FactorMiningConfig; root?: string; targetStrategyId?: string }
+export interface FactorJob { now: number; costs: FactorMiningResult["costs"]; config?: FactorMiningConfig; root?: string; targetStrategyId?: string; faultedTarget?: boolean }
 export function runFactorWorker(job: FactorJob, signal?: AbortSignal): Promise<FactorMiningResult> {
   return new Promise((resolve, reject) => {
     const child = fork(fileURLToPath(new URL("./factor-worker.ts", import.meta.url)), [], {
@@ -85,6 +85,7 @@ export class FactorMiningService {
     if (this.running) return;
 
     const targetStrategyId = opts.targetStrategyId;
+    const faultedTarget = Boolean(targetStrategyId && this.engine.isStrategyFaulted(targetStrategyId));
 
     if (!targetStrategyId && !opts.force) {
       if (now < (state.nextFullRunAt ?? 0)) return;
@@ -108,6 +109,7 @@ export class FactorMiningService {
         config: normalizeFactorMiningConfig(config.factorMining),
         costs: { takerFeeBps: config.takerFeeBps, slippageBps: config.slippageBps },
         targetStrategyId,
+        faultedTarget,
       }, controller.signal);
       await notification;
       if (controller.signal.aborted) throw new Error("因子挖掘已停止");

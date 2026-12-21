@@ -478,16 +478,19 @@ export class PaperTradingEngine {
       const candidate = result.sides[side].candidate;
       if (candidate) {
         validateStrategySpec(candidate.config);
-        if (target && target !== `kline_stats_${side.toLowerCase()}`) throw new Error("挖掘结果包含非目标策略");
-        if (!passesFactorCandidate(candidate, factorWindows(result.windows).validationMinutes > 0)) throw new Error(`${side} 因子未达到验证门槛`);
+        const sideId = `kline_stats_${side.toLowerCase()}`;
+        if (target && target !== sideId) throw new Error("挖掘结果包含非目标策略");
+        const holdoutMinTrades = (result.faultedTarget && this.strategyFaults.has(sideId)) ? 1 : undefined;
+        if (!passesFactorCandidate(candidate, factorWindows(result.windows).validationMinutes > 0, holdoutMinTrades)) throw new Error(`${side} 因子未达到验证门槛`);
       }
     }
     const presetKeys = { streak: "streakConfig", hourly_suppression: "hourlySuppressionConfig",
       deep_rebound: "deepReboundConfig", rebound: "reboundConfig", w_bottom_divergence: "wBottomDivergenceConfig" } as const;
     const proposed = structuredClone(this.config);
     for (const [id, info] of Object.entries(result.strategies ?? {})) {
+      const holdoutMinTrades = (result.faultedTarget && this.strategyFaults.has(id)) ? 1 : undefined;
       if (info.candidate && ((target && target !== id) || info.candidate.strategyId !== id ||
-          !passesFactorEvidence(info.candidate, factorWindows(result.windows).validationMinutes > 0))) {
+          !passesFactorEvidence(info.candidate, factorWindows(result.windows).validationMinutes > 0, holdoutMinTrades))) {
         throw new Error(`${id} 预设未达到验证门槛或不属于本轮目标`);
       }
       if (info.candidate) {
@@ -523,13 +526,17 @@ export class PaperTradingEngine {
     });
 
     if (result.sides.LONG.candidate) {
-      this.strategyFaults.delete("kline_stats_long");
+      if (this.strategyFaults.delete("kline_stats_long")) {
+        this.strategyResetAt.set("kline_stats_long", now);
+      }
     } else if (this.strategyFaults.has("kline_stats_long") && (!target || target === "kline_stats_long")) {
       this.setStrategyMiningCooldown("kline_stats_long", 60, now, result.sides.LONG.reason);
     }
 
     if (result.sides.SHORT.candidate) {
-      this.strategyFaults.delete("kline_stats_short");
+      if (this.strategyFaults.delete("kline_stats_short")) {
+        this.strategyResetAt.set("kline_stats_short", now);
+      }
     } else if (this.strategyFaults.has("kline_stats_short") && (!target || target === "kline_stats_short")) {
       this.setStrategyMiningCooldown("kline_stats_short", 60, now, result.sides.SHORT.reason);
     }
@@ -553,6 +560,7 @@ export class PaperTradingEngine {
           const wasFaulted = this.strategyFaults.has(strategyId);
           if (wasFaulted) {
             this.strategyFaults.delete(strategyId);
+            this.strategyResetAt.set(strategyId, now);
             const label = formatSignalLabel(strategyId as PaperSignalType);
             const holdoutSummary = info.candidate.holdout?.trades
               ? `留出胜率 ${info.candidate.holdout.winRate.toFixed(1)}%`
